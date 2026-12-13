@@ -26,7 +26,7 @@ from .decisions import is_non_retryable_failure as is_non_retryable_failure
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.8.0"
+PLUGIN_VERSION = "1.8.1"
 TARGET_CORE = ">=0.23.0"
 
 _MOA_MODULE = runtime.MOA_MODULE
