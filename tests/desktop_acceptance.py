@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 
 import psutil
-import yaml
 from hermes_cli.config_defaults import DEFAULT_CONFIG
+from hermes_yaml import safe_load
 from http_acceptance import ROOT, fixture_config
 
 from true_moa.offline import isolated_environment
@@ -124,7 +124,7 @@ def main() -> None:
             subprocess.run([node, str(Path(__file__).with_suffix(".cjs"))], env=env, cwd=desktop, check=True, timeout=240)
         finally:
             stop_backend(home, started)
-        config = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+        config = safe_load((home / "config.yaml").read_text(encoding="utf-8"))
         settings = config["plugins"]["entries"]["true-moa"]["settings"]
         assert settings["max_elapsed_s"] == 17 and settings["preset_overrides"] == []
         assert settings["custom_retries"] == 3 and settings["adaptive_cache_keepalive_s"] == 180
