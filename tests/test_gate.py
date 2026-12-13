@@ -1,21 +1,4 @@
-"""Pytest entrypoint for the True MoA live acceptance suite.
-
-The canonical suite lives in ``selftest.py`` at the repository root. This
-module is deliberately a thin wrapper: ``python selftest.py`` and
-``pytest tests/`` exercise the exact same guarantees instead of maintaining a
-second copy of the checks (which is how the six-field schema expectation
-drifted away from the runtime's nine fields).
-
-``selftest.py`` wraps live Hermes seams, so it requires ``hermes_cli`` and
-``agent`` on the import path. When they are absent this test is skipped with an
-explicit reason; the core-independent guarantees live in
-``tests/test_static_contract.py``. CI runs only that file and never collects
-this wrapper, so no test is skipped in CI.
-
-Run locally:
-    PYTHONPATH=<hermes-workspace> .venv/bin/python -m pytest tests/ -q -rs
-Exit code 0 = every applicable guarantee held.
-"""
+"""Exercise the isolated Hermes integration suite from pytest."""
 
 from __future__ import annotations
 
@@ -42,5 +25,9 @@ _CORE_AVAILABLE = all(
 )
 def test_all_guarantees() -> None:
     """All offline recovery guarantees in ``selftest.py`` must hold."""
-    from selftest import main
-    assert main() == 0
+    from true_moa.offline import run
+
+    result = run(retries=3)
+    assert result["ok"], result["log"]
+    for skip in result["skipped"]:
+        print(skip)

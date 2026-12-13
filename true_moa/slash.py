@@ -102,6 +102,10 @@ def configure_fallback(tokens: list[str]) -> tuple[bool, str]:
         return False, i18n.msg("fb_moa_forbidden", lang=lang)
 
     normalized_spec = ", ".join(f"{entry['provider']}:{entry['model']}" for entry in chain)
+    try:
+        doctor.validate_backups(normalized_spec, lang)
+    except ValueError as exc:
+        return False, str(exc)
     patch: dict[str, object] = {
         "enable_secondary_fallback": True,
         "secondary_reference_model": normalized_spec,
@@ -251,8 +255,19 @@ def format_cache_telemetry() -> str:
         + int(tel.get("total_cache_read_tokens") or 0)
         + int(tel.get("total_cache_write_tokens") or 0)
     )
+    price = "—"
+    if tel["priced_calls"]:
+        price = "$" + str(tel["cost_usd"])
+        if tel["included_calls"] == tel["priced_calls"]:
+            price = i18n.msg("cost_included", lang=lang)
+        elif tel["estimated_calls"]:
+            price = i18n.msg("cost_estimated", lang=lang, price=price)
+    latency = f"{tel['p50_ms']} / {tel['p95_ms']} ms" if tel["timed_calls"] else "—"
+    recovery = f"{tel['recovered_runs']}/{tel['retried_runs']}" if tel["retried_runs"] else "—"
     return i18n.msg(
         "cache_report",
+        price=price, priced=tel["priced_calls"], latency=latency, recovery=recovery, backups=tel["backup_calls"],
+        success=f"{tel['success_pct']}%" if tel["classified_calls"] else "—",
         lang=lang,
         days=summary["days"],
         calls=calls,
@@ -276,10 +291,14 @@ def format_cache_telemetry() -> str:
 
 
 def _status_block() -> str:
-    cfg = state.load()
+    base = state.load()
+    host = doctor._load_hermes_config()
+    preset, _ = doctor.active_preset(host)
+    cfg = state.for_preset(preset, base)
     lang = i18n.active_language(cfg)
-    info = gate.status()
+    info = gate.status(cfg)
     summary = report.summary()
+    health = doctor.run_structured(lang, config=base, host_config=host, status=info, telemetry=summary)
     counters = summary["counters"]
     ladder = " → ".join(f"{item:g}s" for item in info["ladder"])
     budget = float(info.get("max_wait_budget_s") or 0.0)
@@ -295,7 +314,7 @@ def _status_block() -> str:
         else i18n.msg("status_mode_seams", lang=lang, count=len(info["wrapped"]), total=total_seams)
     )
     headline = (
-        i18n.msg("status_armed", lang=lang)
+        i18n.msg("status_armed" if health["ready"] else "status_not_ready", lang=lang)
         if info["installed"] and info["enabled"]
         else i18n.msg("status_standby", lang=lang)
         if info["installed"]
@@ -326,6 +345,9 @@ def _status_block() -> str:
         "status_block",
         lang=lang,
         headline=headline,
+        preset=preset or "-",
+        available=health["advisors"],
+        required=health["required"],
         core_version=info["core_version"],
         target_core=info["target_core"],
         plugin_version=info["plugin_version"],
@@ -350,6 +372,8 @@ def _status_block() -> str:
         outages=counters["reference_outage"],
         blocked=counters["aggregator_fallback_blocked"],
     )
+    if info["enabled"] and info["installed"] and health["issues"]:
+        text += "\n  " + health["issues"][0]
     if info["compat_error"]:
         extra = [i18n.msg("status_compat_failed", lang=lang, error=info["compat_error"])]
         extra.extend(f"                  · {item}" for item in info["compat_missing"])

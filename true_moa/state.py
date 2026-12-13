@@ -13,8 +13,11 @@ import logging
 import math
 import os
 import shutil
+import sys
 import tempfile
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,8 @@ DEFAULTS: dict[str, Any] = {
     "ladder": [15, 30, 60, 60, 60],
     "block_aggregator_fallback": True,
     "max_wait_budget_s": 0.0,
+    "max_elapsed_s": 0.0,
+    "cooldown_s": 0,
     "enable_secondary_fallback": False,
     "secondary_reference_model": "",
     "fallback_trigger_attempts": 2,
@@ -45,7 +50,9 @@ DEFAULTS: dict[str, Any] = {
     "concise_advisory": False,
     "guard_empty_responses": True,
     "fallback_sticky_s": 300,
+    "preset_overrides": [],
 }
+GLOBAL_FIELDS = frozenset({"enabled", "language", "preset_overrides"})
 
 _VI_ALIASES = frozenset({"vi", "vn", "vi-vn", "vietnamese", "tiếng việt", "tieng viet"})
 _EN_ALIASES = frozenset({"en", "en-us", "en-gb", "english", "tiếng anh", "tieng anh"})
@@ -161,8 +168,8 @@ def _parse_custom_retries(val: Any) -> int:
 
 def _read_hermes_api_max_retries() -> int:
     try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
+        from hermes_cli import config
+        cfg = getattr(config, "load_config_readonly", config.load_config)()
         val = int(cfg.get("agent", {}).get("api_max_retries", 3))
         return max(1, min(25, val))
     except Exception:
@@ -198,12 +205,11 @@ def effective_ladder(config: dict[str, Any] | None = None) -> list[float]:
     return [float(x) for x in config.get("ladder") or DEFAULTS["ladder"]]
 
 
-def ladder_source(config: dict[str, Any] | None = None) -> tuple[str, int]:
+def ladder_source(config: dict[str, Any] | None = None, *, ladder: list[float] | None = None) -> tuple[str, int]:
     """Returns (source_name, attempts_count) e.g. ('custom', 5), ('sync', 13), ('manual', len(ladder)+1)."""
     if config is None:
         config = load()
-    lad = effective_ladder(config)
-    attempts = len(lad) + 1
+    attempts = len(effective_ladder(config) if ladder is None else ladder) + 1
     custom = _parse_custom_retries(config.get("custom_retries"))
     if custom > 0:
         return "custom", attempts
@@ -280,8 +286,25 @@ def _read_state_file() -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _hermes_context() -> bool:
+    return type(_ctx_ref).__module__ in {"hermes_cli.plugins_context", "hermes_cli.plugins"} and getattr(_ctx_ref, "plugin_id", "") == "true-moa"
+
+
+def _entry_settings(config: dict[str, Any]) -> dict[str, Any]:
+    entry = (config.get("plugins") or {}).get("entries", {}).get("true-moa") or {}
+    source = {**(entry.get("config") or {}), **(entry.get("settings") or {})}
+    return {k: source[k] for k in DEFAULTS if source.get(k) is not None}
+
+
 def _read_ctx_settings() -> dict[str, Any] | None:
     ctx = _ctx_ref
+    if _hermes_context() or ctx is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+        except ImportError:
+            pass
+        else:
+            return _entry_settings(load_config_readonly() or {})
     if ctx is None or not callable(getattr(ctx, "get_config", None)):
         return None
     values: dict[str, Any] = {}
@@ -296,32 +319,39 @@ def _read_ctx_settings() -> dict[str, Any] | None:
     return values or None
 
 
-def _clamp_int(
-    raw: Any,
-    default: int,
-    low: int,
-    high: int,
-    *,
-    min_accepted: int | None = None,
-) -> int:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        fval = float(raw)
-        if math.isfinite(fval) and (min_accepted is None or fval >= min_accepted):
-            return int(min(high, max(low, int(fval))))
-        return default
-    if isinstance(raw, str):
+INTEGER_LIMITS = {
+    "custom_retries": (0, 25),
+    "cooldown_s": (0, 3600),
+    "fallback_trigger_attempts": (1, 10),
+    "min_healthy_references": (0, 8),
+    "adaptive_max_interval": (2, 20),
+    "adaptive_cache_keepalive_s": (0, 3600),
+    "fallback_sticky_s": (0, 3600),
+}
+
+
+def parse_ladder(value: Any, *, strict: bool = False) -> list[float]:
+    if isinstance(value, str):
         try:
-            parsed = int(raw.strip())
-        except ValueError:
-            return default
-        if min_accepted is not None and parsed < min_accepted:
-            return default
-        return int(min(high, max(low, parsed)))
-    return default
+            if value.lstrip().startswith("["):
+                value = json.loads(value)
+            else:
+                value = [float(part) for part in value.split(",") if part.strip()]
+        except (ValueError, OverflowError):
+            return []
+    if not isinstance(value, list) or (strict and len(value) > 24):
+        return []
+    clean = []
+    for step in value[:24]:
+        if isinstance(step, (float, int)) and not isinstance(step, bool) and 0 <= step <= sys.float_info.max:
+            clean.append(float(step))
+        elif strict:
+            return []
+    return clean if math.isfinite(sum(clean)) else []
 
 
-def _normalise(raw: Any) -> dict[str, Any]:
-    config = dict(DEFAULTS)
+def _normalise_values(raw: Any) -> dict[str, Any]:
+    config: dict[str, Any] = {}
     if not isinstance(raw, dict):
         return config
     if "language" in raw and raw.get("language") is not None:
@@ -329,21 +359,9 @@ def _normalise(raw: Any) -> dict[str, Any]:
     if isinstance(raw.get("enabled"), bool):
         config["enabled"] = raw["enabled"]
 
-    ladder = raw.get("ladder")
-    if isinstance(ladder, str):
-        try:
-            ladder = json.loads(ladder)
-        except ValueError:
-            try:
-                ladder = [float(item.strip()) for item in ladder.split(",") if item.strip()]
-            except ValueError:
-                ladder = None
-    if isinstance(ladder, list):
-        clean = [float(item) for item in ladder[:24]
-                 if isinstance(item, (int, float)) and not isinstance(item, bool)
-                 and math.isfinite(float(item)) and item >= 0]
-        if clean:
-            config["ladder"] = clean
+    ladder = parse_ladder(raw.get("ladder"))
+    if ladder:
+        config["ladder"] = ladder
 
     for bool_key in (
         "sync_hermes_retries",
@@ -357,35 +375,84 @@ def _normalise(raw: Any) -> dict[str, Any]:
         if isinstance(raw.get(bool_key), bool):
             config[bool_key] = raw[bool_key]
 
-    config["custom_retries"] = _clamp_int(
-        raw.get("custom_retries"), int(DEFAULTS["custom_retries"]), 0, 25, min_accepted=0
-    )
-    budget = raw.get("max_wait_budget_s")
-    if (isinstance(budget, (int, float)) and not isinstance(budget, bool)
-            and math.isfinite(float(budget)) and budget >= 0):
-        config["max_wait_budget_s"] = float(budget)
+    for key, (low, high) in INTEGER_LIMITS.items():
+        value = raw.get(key)
+        if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (ValueError, OverflowError):
+            continue
+        if number >= low or (key == "adaptive_max_interval" and number == 1):
+            config[key] = min(high, max(low, number))
+
+    for key in ("max_wait_budget_s", "max_elapsed_s"):
+        budget = raw.get(key)
+        if (isinstance(budget, (int, float)) and not isinstance(budget, bool)
+                and 0 <= budget <= sys.float_info.max):
+            config[key] = float(budget)
 
     sec_model = raw.get("secondary_reference_model")
     if isinstance(sec_model, str):
         config["secondary_reference_model"] = sec_model.strip()
 
-    config["fallback_trigger_attempts"] = _clamp_int(
-        raw.get("fallback_trigger_attempts"), int(DEFAULTS["fallback_trigger_attempts"]), 1, 10, min_accepted=1
-    )
-    config["min_healthy_references"] = _clamp_int(
-        raw.get("min_healthy_references"), int(DEFAULTS["min_healthy_references"]), 0, 8, min_accepted=0
-    )
-    config["adaptive_max_interval"] = _clamp_int(
-        raw.get("adaptive_max_interval"), int(DEFAULTS["adaptive_max_interval"]), 2, 20, min_accepted=1
-    )
-    config["adaptive_cache_keepalive_s"] = _clamp_int(
-        raw.get("adaptive_cache_keepalive_s"), int(DEFAULTS["adaptive_cache_keepalive_s"]), 0, 3600, min_accepted=0
-    )
-    config["fallback_sticky_s"] = _clamp_int(
-        raw.get("fallback_sticky_s"), int(DEFAULTS["fallback_sticky_s"]), 0, 3600, min_accepted=0
-    )
-
     return config
+
+
+def _normalise(raw: Any) -> dict[str, Any]:
+    config = {**DEFAULTS, **_normalise_values(raw)}
+    entries = raw.get("preset_overrides") if isinstance(raw, dict) else None
+    overrides: dict[str, dict[str, Any]] = {}
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            patch = entry.get("settings")
+            if not isinstance(name, str) or not name.strip() or not isinstance(patch, dict):
+                continue
+            normalized = _normalise_values(patch)
+            values = {k: v for k, v in normalized.items() if k not in GLOBAL_FIELDS}
+            if values:
+                overrides[name] = values
+    config["preset_overrides"] = [{"name": name, "settings": values} for name, values in overrides.items()]
+    return config
+
+
+def overrides_for(name: str, config: dict[str, Any]) -> dict[str, Any]:
+    return next((dict(item["settings"]) for item in config.get("preset_overrides", []) if item["name"] == name), {})
+
+
+def for_preset(name: str | None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = load() if config is None else config
+    return {**base, **overrides_for(name, base)} if name else base
+
+
+def one_shot_preset(preset: dict[str, Any]) -> str:
+    from . import routes
+
+    return routes.one_shot(routes.host_config(), preset).name
+
+
+def save_preset(name: str, patch: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:
+    if not name.strip() or any(k not in DEFAULTS or k in GLOBAL_FIELDS for k in patch):
+        raise ValueError("Invalid preset override")
+
+    def apply(base: dict[str, Any]) -> dict[str, Any]:
+        overrides = overrides_for(name, base)
+        if reset:
+            overrides.clear()
+        for field, value in patch.items():
+            if value is None:
+                overrides.pop(field, None)
+            else:
+                overrides[field] = value
+        entries = [item for item in base["preset_overrides"] if item["name"] != name]
+        if overrides:
+            entries.append({"name": name, "settings": overrides})
+        return {"preset_overrides": entries}
+
+    return _save(apply)
 
 
 def _write_state_file(value: dict[str, Any]) -> None:
@@ -409,50 +476,58 @@ def _write_state_file(value: dict[str, Any]) -> None:
         raise
 
 
-def _write_ctx_settings(patch: dict[str, Any]) -> None:
-    ctx = _ctx_ref
-    setter = getattr(ctx, "set_config", None) if ctx is not None else None
-    if callable(setter):
-        for key, value in patch.items():
-            if key in DEFAULTS:
-                setter(key, value)
-        return
+@contextmanager
+def _settings_transaction() -> Iterator[Any]:
+    if _hermes_context() or _ctx_ref is None:
+        try:
+            from hermes_cli import config as host
+            from hermes_cli.plugins_state import _locked_plugin_state
+        except ImportError:
+            pass
+        else:
+            with _locked_plugin_state(host.get_config_path()), host._CONFIG_LOCK:
+                yield host
+            return
+    yield None
+
+
+def _transaction_values(host: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    stored = _read_state_file() or {}
+    live = _entry_settings(host.read_user_config_raw()) if host else (_read_ctx_settings() or {})
+    return _normalise({**stored, **live}), live
+
+
+def _write_ctx_settings(patch: dict[str, Any], host: Any) -> None:
     if not patch:
         return
-    try:
-        from hermes_cli.config import load_config, save_config
-        config = load_config()
-        plugins = config.setdefault("plugins", {})
-        if not isinstance(plugins, dict):
-            plugins = config["plugins"] = {}
-        entries = plugins.setdefault("entries", {})
-        if not isinstance(entries, dict):
-            entries = plugins["entries"] = {}
-        entry = entries.setdefault("true-moa", {})
-        if not isinstance(entry, dict):
-            entry = entries["true-moa"] = {}
-        settings = entry.setdefault("settings", {})
-        if not isinstance(settings, dict):
-            settings = entry["settings"] = {}
-        settings.update({key: value for key, value in patch.items() if key in DEFAULTS})
-        save_config(config)
-    except Exception as exc:
-        raise RuntimeError(f"could not persist True MoA settings: {exc}") from exc
+    if host is not None:
+        from hermes_cli import managed_scope
 
-
-def _seed_missing_ctx_settings(value: dict[str, Any]) -> None:
-    """Seed fields omitted by older releases without overwriting saved user values."""
-    ctx = _ctx_ref
-    getter = getattr(ctx, "get_config", None) if ctx is not None else None
-    setter = getattr(ctx, "set_config", None) if ctx is not None else None
-    if not callable(getter) or not callable(setter):
+        paths = {("plugins", "entries", "true-moa", "settings", key) for key in patch}
+        if host.is_managed() or any(managed_scope.is_key_managed(".".join(path)) for path in paths):
+            raise PermissionError("True MoA settings are managed by the administrator")
+        partial = {"plugins": {"entries": {"true-moa": {"settings": patch}}}}
+        host.save_config(partial, preserve_keys=paths, merge_existing=True)
         return
-    for key in DEFAULTS:
-        try:
-            if getter(key, None) is None:
-                setter(key, value[key])
-        except Exception as exc:
-            logger.warning("true-moa: could not initialize plugin setting %s (%s)", key, exc)
+    if _ctx_ref is None:
+        from hermes_cli.config import load_config, save_config
+
+        config = load_config()
+        entries = config.setdefault("plugins", {}).setdefault("entries", {})
+        entries.setdefault("true-moa", {}).setdefault("settings", {}).update(patch)
+        save_config(config)
+        return
+    ctx = _ctx_ref
+    previous = {key: ctx.get_config(key, None) for key in patch}
+    committed: list[str] = []
+    try:
+        for key, value in patch.items():
+            ctx.set_config(key, value)
+            committed.append(key)
+    except Exception:
+        for key in reversed(committed):
+            ctx.set_config(key, previous[key])
+        raise
 
 
 def load() -> dict[str, Any]:
@@ -461,31 +536,50 @@ def load() -> dict[str, Any]:
         raw_file = _read_state_file()
         raw_ctx = _read_ctx_settings()
         value = _normalise({**(raw_file or {}), **(raw_ctx or {})})
-        if _ctx_ref is not None:
-            _seed_missing_ctx_settings(value)
-            raw_ctx = _read_ctx_settings()
-            value = _normalise({**(raw_file or {}), **(raw_ctx or {})})
-        if raw_ctx and raw_file != value:
+        seed = _ctx_ref is not None and callable(getattr(_ctx_ref, "set_config", None))
+        missing = seed and DEFAULTS.keys() - (raw_ctx or {}).keys()
+        if missing or (raw_ctx and raw_file != value):
             try:
-                _write_state_file(value)
-            except OSError as exc:
-                logger.warning("true-moa: could not refresh state.json from plugin settings (%s)", exc)
+                with _settings_transaction() as host:
+                    value, latest = _transaction_values(host)
+                    if seed:
+                        _write_ctx_settings({k: value[k] for k in DEFAULTS if k not in latest}, host)
+                    _write_state_file(value)
+            except (OSError, RuntimeError) as exc:
+                logger.warning("true-moa: could not synchronize settings (%s)", exc)
         return dict(value)
 
 
 def enabled() -> bool:
+    getter = getattr(_ctx_ref, "get_config", None)
+    if callable(getter):
+        value = getter("enabled", None)
+        if isinstance(value, bool):
+            return value
     return bool(load()["enabled"])
 
 
 def save(patch: dict[str, Any]) -> dict[str, Any]:
     """Persist a partial update to live plugin settings and the CLI snapshot."""
-    with _lock:
-        merged = dict(load())
-        merged.update(patch)
-        merged = _normalise(merged)
-        normalized_patch = {k: merged[k] for k in patch if k in DEFAULTS}
-        _write_ctx_settings(normalized_patch)
-        _write_state_file(merged)
+    return _save(lambda _: patch)
+
+
+def _save(update: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        with _lock, _settings_transaction() as host:
+            current, live = _transaction_values(host)
+            patch = update(current)
+            merged = _normalise({**current, **patch})
+            fields = set(patch).intersection(DEFAULTS)
+            if _ctx_ref is not None:
+                fields.update(DEFAULTS.keys() - live.keys())
+            _write_ctx_settings({k: merged[k] for k in merged if k in fields}, host)
+            try:
+                _write_state_file(merged)
+            except OSError as exc:
+                logger.warning("true-moa: saved in Hermes, CLI snapshot refresh pending (%s)", exc)
+    except Exception as exc:
+        raise RuntimeError(f"could not persist True MoA settings: {exc}") from exc
     if STATE_PATH is None:
         try:
             from hermes_cli.plugin_events import broadcast_plugin_event

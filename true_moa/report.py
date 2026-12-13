@@ -11,9 +11,12 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import shutil
 import threading
 import time
+from collections import Counter, defaultdict, deque
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -169,146 +172,245 @@ def tail(limit: int = 20) -> list[dict[str, Any]]:
     return list(reversed(rows))
 
 
-def _as_int(value: Any) -> int:
+_EVENTS = (
+    "reference_retry", "reference_fallback_switched", "reference_outage", "aggregator_fallback_blocked",
+    "quorum_accepted", "gate_installed", "adaptive_fanout_skipped", "sticky_fallback_reused",
+    "chunked_trim_applied", "empty_response_rejected", "gate_interrupted", "duplicate_advisor_blocked",
+)
+_METRICS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens", "latency_ms")
+
+
+def _number(value: Any) -> int:
     try:
-        return int(value or 0)
-    except (TypeError, ValueError):
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def _as_float(value: Any) -> float:
+def known_price(status: Any, amount: Any) -> dict[str, str]:
+    if status not in ("actual", "estimated", "included") or amount is None:
+        return {}
     try:
-        return float(value or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+        cost = Decimal(str(amount))
+    except (InvalidOperation, ValueError):
+        return {}
+    if not cost.is_finite() or cost < 0 or not math.isfinite(float(cost)) or (status == "included" and cost != 0):
+        return {}
+    return {"cost_status": status, "cost_usd": str(cost)}
+
+
+def percentile(histogram: Counter[int], percent: int) -> int | None:
+    rank = math.ceil(sum(histogram.values()) * percent / 100)
+    for elapsed in sorted(histogram):
+        rank -= histogram[elapsed]
+        if rank <= 0:
+            return elapsed
+    return None
+
+
+def _quality(metrics: Counter[str], latency: Counter[int], cost: Decimal) -> dict[str, Any]:
+    known = metrics["classified"]
+    priced = metrics["priced"]
+    return {
+        "success_pct": round(100 * metrics["successful"] / known, 1) if known else None,
+        "classified_calls": known, "backup_calls": metrics["backup"],
+        "p50_ms": percentile(latency, 50), "p95_ms": percentile(latency, 95),
+        "timed_calls": sum(latency.values()), "cost_usd": str(cost) if priced else None,
+        "priced_calls": priced, "estimated_calls": metrics["estimated"], "included_calls": metrics["included"],
+    }
+
+
+class _Totals:
+    def __init__(self) -> None:
+        self.events = Counter(dict.fromkeys(_EVENTS, 0))
+        self.latencies: defaultdict[str, Counter[int]] = defaultdict(Counter)
+        self.costs: defaultdict[str, Decimal] = defaultdict(Decimal)
+        self.retried = 0
+        self.recovered = 0
+        self.models: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        self.diagnoses: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        self.recent: deque[dict[str, Any]] = deque(maxlen=32)
+        self.history: deque[dict[str, Any]] = deque(maxlen=512)
+
+    def add(self, row: dict[str, Any]) -> None:
+        name = str(row.get("event", ""))
+        self.recent.append(row)
+        if name in self.events:
+            self.events[name] += 1
+        if name in {"advisor_turn", "reference_call", "reference_outage", "gate_interrupted", "advice_reused",
+                    "reference_retry", "reference_wait"}:
+            self.history.append(row)
+        outcome = row.get("outcome")
+        if name == "advisor_turn" and outcome in ("accepted", "quorum", "halt") and _number(row.get("attempts")) > 1:
+            self.retried += 1
+            if outcome in ("accepted", "quorum"):
+                self.recovered += 1
+        if name != "reference_call":
+            return
+        label = str(row.get("label") or row.get("model_key") or "unknown")
+        model = self.models[label]
+        model["calls"] += 1
+        if outcome in ("failed", "empty", "ok"):
+            model["classified"] += 1
+            model["successful" if outcome == "ok" else "failed"] += 1
+        if row.get("backup") is True:
+            model["backup"] += 1
+        if row.get("latency_source") == "worker" and type(row.get("latency_ms")) is int and row["latency_ms"] >= 0:
+            self.latencies[label][row["latency_ms"]] += 1
+        price = known_price(row.get("cost_status"), row.get("cost_usd"))
+        if price:
+            self.costs[label] += Decimal(price["cost_usd"])
+            model["priced"] += 1
+            model[price["cost_status"]] += 1
+        for field in _METRICS:
+            model[field] += _number(row.get(field))
+        if row.get("latency_source") == "batch":
+            model["batch_estimates"] += 1
+        diagnosis = str(row.get("diagnosis") or "miss_other")
+        self.diagnoses[label][diagnosis] += 1
+        if diagnosis != "first_call":
+            try:
+                model["prefix_sum"] += round(10 * float(row.get("prefix_match_pct") or 0))
+            except (ValueError, TypeError, OverflowError):
+                return
+            model["prefix_count"] += 1
+
+    def merge(self, day: _Totals) -> None:
+        self.events.update(day.events)
+        self.retried += day.retried
+        self.recovered += day.recovered
+        self.recent.extend(day.recent)
+        self.history.extend(day.history)
+        for label, data in day.models.items():
+            self.models[label].update(data)
+            self.latencies[label].update(day.latencies[label])
+            self.costs[label] += day.costs[label]
+            self.diagnoses[label].update(day.diagnoses[label])
+
+    def telemetry(self) -> dict[str, Any]:
+        totals: Counter[str] = Counter()
+        latency: Counter[int] = Counter()
+        reasons: Counter[str] = Counter()
+        rows = []
+        for label, metrics in self.models.items():
+            totals.update(metrics)
+            latency.update(self.latencies[label])
+            reasons.update(self.diagnoses[label])
+            n = metrics["calls"]
+            rows.append({
+                **_quality(metrics, self.latencies[label], self.costs[label]),
+                "label": label, "calls": n, "failed": metrics["failed"],
+                "cache_hit_pct": _hit_rate(metrics),
+                "avg_output_tokens": round(metrics["output_tokens"] / n),
+                "avg_latency_ms": round(metrics["latency_ms"] / n),
+                "top_diagnosis": self.diagnoses[label].most_common(1)[0][0],
+            })
+        n = max(1, totals["calls"])
+        return {
+            **_quality(totals, latency, sum(self.costs.values(), Decimal(0))),
+            "retried_runs": self.retried, "recovered_runs": self.recovered,
+            "recovery_pct": round(100 * self.recovered / self.retried, 1) if self.retried else None,
+            **{f"total_{key}": totals[key] for key in _METRICS},
+            "calls": totals["calls"], "failed": totals["failed"],
+            "batch_estimates": totals["batch_estimates"],
+            "cache_hit_pct": _hit_rate(totals),
+            "avg_output_tokens": round(totals["output_tokens"] / n),
+            "avg_reasoning_pct": round(100 * totals["reasoning_tokens"] / totals["output_tokens"], 1) if totals["output_tokens"] else 0.0,
+            "avg_latency_ms": round(totals["latency_ms"] / n),
+            "avg_prefix_match_pct": round(totals["prefix_sum"] / (10 * max(1, totals["prefix_count"])), 1),
+            "miss_reasons": dict(reasons),
+            "by_model": sorted(rows, key=lambda item: (-item["calls"], item["label"])),
+        }
+
+    def turns(self) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for row in self.history:
+            turn = row.get("turn")
+            if not isinstance(turn, str):
+                continue
+            entry = groups.pop(turn, {"turn": turn, "calls": [], "waits": [], "outcome": "pending"})
+            entry.update({key: row[key] for key in ("utc", "preset", "attempts", "total", "healthy", "elapsed_ms") if key in row})
+            if row["event"] == "reference_call":
+                entry["calls"].append({key: row.get(key) for key in (
+                    "label", "outcome", "latency_ms", "latency_source", "attempt", "status_code", "slot_index", "backup",
+                )})
+            elif row["event"] == "reference_retry":
+                entry["waits"].append({key: row.get(key) for key in ("attempt", "delay_s", "retry_after_s", "ts")})
+            elif row["event"] == "reference_wait":
+                waits = entry["waits"]
+                if waits and waits[-1]["attempt"] == row.get("attempt"):
+                    waits[-1].update(actual_ms=row.get("actual_ms"), result=row.get("wait_result"))
+                if row.get("wait_result") == "disabled":
+                    entry["outcome"] = "interrupted"
+            else:
+                entry["outcome"] = row.get("outcome") or ("interrupted" if row["event"] == "gate_interrupted" else "halt")
+                if row.get("failed"):
+                    entry["failed"] = row["failed"]
+            groups[turn] = entry
+        return list(reversed(list(groups.values())[-12:]))
+
+
+def _hit_rate(values: Counter[str]) -> float:
+    tokens = values["input_tokens"] + values["cache_read_tokens"] + values["cache_write_tokens"]
+    return round(100 * values["cache_read_tokens"] / tokens, 1) if tokens else 0.0
+
+
+class _Day:
+    def __init__(self) -> None:
+        self.offset = 0
+        self.signature = (0, 0, 0)
+        self.totals = _Totals()
+
+    def refresh(self, path: Path) -> None:
+        stat = path.stat()
+        signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        if signature == self.signature:
+            return
+        if stat.st_ino != self.signature[0] or stat.st_size <= self.signature[1]:
+            self.offset = 0
+            self.totals = _Totals()
+        with path.open("rb") as stream:
+            stream.seek(self.offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeError):
+                    row = None
+                if isinstance(row, dict):
+                    self.totals.add(row)
+                self.offset += len(line)
+        self.signature = signature
+
+
+_days: dict[Path, _Day] = {}
 
 
 def summary(window_days: int = RETENTION_DAYS) -> dict[str, Any]:
-    """Counters and per-reference cache telemetry over the active retention window."""
+    """Merge append-only daily totals within a local calendar window."""
     if REPORT_DIR is None:
         migrate_legacy_reports()
     active_dir = resolve_report_dir()
-    files = sorted(active_dir.glob("gate-*.jsonl")) if active_dir.exists() else []
-    if window_days > 0 and len(files) > window_days:
-        files = files[-window_days:]
-    counters = {
-        "reference_retry": 0,
-        "reference_fallback_switched": 0,
-        "reference_outage": 0,
-        "aggregator_fallback_blocked": 0,
-        "quorum_accepted": 0,
-        "gate_installed": 0,
-        "adaptive_fanout_skipped": 0,
-        "sticky_fallback_reused": 0,
-        "chunked_trim_applied": 0,
-        "empty_response_rejected": 0,
-    }
-    ref_calls = 0
-    total_input = 0
-    total_cache_read = 0
-    total_cache_write = 0
-    total_output = 0
-    total_reasoning = 0
-    total_latency_ms = 0
-    prefix_match_sum = 0.0
-    prefix_match_samples = 0
-    miss_reasons: dict[str, int] = {}
-    model_buckets: dict[str, dict[str, Any]] = {}
-
-    days = len(files)
-    last: dict[str, Any] | None = None
-    for path in files:
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    name = row.get("event")
-                    if name in counters:
-                        counters[name] += 1
-                    elif name == "reference_call":
-                        ref_calls += 1
-                        inp = max(0, _as_int(row.get("input_tokens")))
-                        cr = max(0, _as_int(row.get("cache_read_tokens")))
-                        cw = max(0, _as_int(row.get("cache_write_tokens")))
-                        out_tok = max(0, _as_int(row.get("output_tokens")))
-                        reas_tok = max(0, _as_int(row.get("reasoning_tokens")))
-                        lat_ms = max(0, _as_int(row.get("latency_ms")))
-                        diag = str(row.get("diagnosis") or "miss_other")
-                        lbl = str(row.get("label") or row.get("model_key") or "unknown")
-
-                        total_input += inp
-                        total_cache_read += cr
-                        total_cache_write += cw
-                        total_output += out_tok
-                        total_reasoning += reas_tok
-                        total_latency_ms += lat_ms
-                        miss_reasons[diag] = miss_reasons.get(diag, 0) + 1
-                        if diag != "first_call":
-                            prefix_match_sum += _as_float(row.get("prefix_match_pct"))
-                            prefix_match_samples += 1
-
-                        bucket = model_buckets.get(lbl)
-                        if bucket is None:
-                            bucket = {
-                                "label": lbl,
-                                "calls": 0,
-                                "prompt_tokens": 0,
-                                "cache_read_tokens": 0,
-                                "output_tokens": 0,
-                                "latency_ms": 0,
-                                "diag_counts": {},
-                            }
-                            model_buckets[lbl] = bucket
-                        bucket["calls"] += 1
-                        bucket["prompt_tokens"] += inp + cr + cw
-                        bucket["cache_read_tokens"] += cr
-                        bucket["output_tokens"] += out_tok
-                        bucket["latency_ms"] += lat_ms
-                        diag_map = bucket["diag_counts"]
-                        diag_map[diag] = diag_map.get(diag, 0) + 1
-                    last = row
-        except OSError:
-            continue
-
-    total_prompt = total_input + total_cache_read + total_cache_write
-    by_model: list[dict[str, Any]] = []
-    for bucket in sorted(model_buckets.values(), key=lambda b: (-b["calls"], b["label"]))[:8]:
-        calls_n = bucket["calls"]
-        b_prompt = bucket["prompt_tokens"]
-        b_diag_counts = bucket["diag_counts"]
-        top_diag = max(b_diag_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if b_diag_counts else "first_call"
-        by_model.append({
-            "label": bucket["label"],
-            "calls": calls_n,
-            "cache_hit_pct": round(100.0 * bucket["cache_read_tokens"] / b_prompt, 1) if b_prompt > 0 else 0.0,
-            "avg_output_tokens": round(bucket["output_tokens"] / calls_n) if calls_n > 0 else 0,
-            "avg_latency_ms": round(bucket["latency_ms"] / calls_n) if calls_n > 0 else 0,
-            "top_diagnosis": top_diag,
-        })
-
-    reference_telemetry = {
-        "calls": ref_calls,
-        "total_input_tokens": total_input,
-        "total_cache_read_tokens": total_cache_read,
-        "total_cache_write_tokens": total_cache_write,
-        "total_output_tokens": total_output,
-        "total_reasoning_tokens": total_reasoning,
-        "cache_hit_pct": round(100.0 * total_cache_read / total_prompt, 1) if total_prompt > 0 else 0.0,
-        "avg_output_tokens": round(total_output / ref_calls) if ref_calls > 0 else 0,
-        "avg_reasoning_pct": round(100.0 * total_reasoning / total_output, 1) if total_output > 0 else 0.0,
-        "avg_latency_ms": round(total_latency_ms / ref_calls) if ref_calls > 0 else 0,
-        "avg_prefix_match_pct": round(prefix_match_sum / prefix_match_samples, 1) if prefix_match_samples > 0 else 0.0,
-        "miss_reasons": miss_reasons,
-        "by_model": by_model,
-    }
+    today = datetime.date.today()
+    days = min(window_days, RETENTION_DAYS) if window_days > 0 else RETENTION_DAYS
+    first = today - datetime.timedelta(days=days - 1)
+    totals = _Totals()
+    with _lock:
+        paths = sorted(active_dir.glob("gate-????????.jsonl"))
+        for stale in set(_days).difference(paths):
+            del _days[stale]
+        for path in paths:
+            if not first.strftime("%Y%m%d") <= path.stem[5:] <= today.strftime("%Y%m%d"):
+                continue
+            day = _days.setdefault(path, _Day())
+            try:
+                day.refresh(path)
+            except OSError:
+                continue
+            totals.merge(day.totals)
     return {
-        "days": days,
-        "counters": counters,
-        "reference_telemetry": reference_telemetry,
-        "last": last,
+        "days": days, "counters": dict(totals.events), "reference_telemetry": totals.telemetry(),
+        "last": totals.recent[-1] if totals.recent else None,
+        "recent": list(totals.recent)[-8:], "turns": totals.turns(),
     }

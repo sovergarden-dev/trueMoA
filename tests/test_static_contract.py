@@ -80,7 +80,7 @@ def test_schema_matches_runtime_defaults() -> None:
     schema = _manifest()["config_schema"]
     defaults = _defaults()
     assert set(schema) == set(defaults)
-    assert len(defaults) == 18
+    assert defaults["max_elapsed_s"] == 0 and defaults["cooldown_s"] == 0
     assert _state().DEFAULTS == defaults, "runtime DEFAULTS drifted from source"
     assert defaults["language"] == "en"
     assert schema["language"].get("choices") == ["en", "vi"]

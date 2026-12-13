@@ -31,6 +31,7 @@ _REFUSAL_PATTERNS = (
     re.compile(r"\bi\s+(?:cannot|can't|do\s+not|don't|am\s+unable\s+to)\s+(?:access|read|open|view|browse|run|execute|inspect|check)\b", re.IGNORECASE),
     re.compile(r"\bunable\s+to\s+(?:access|read|open|view|run|execute|inspect)\b", re.IGNORECASE),
     re.compile(r"\bi\s+don'?t\s+have\s+(?:access|tools|the\s+ability)\s+to\b", re.IGNORECASE),
+    re.compile(r"\b(?:tôi|mình|tớ|em)?\s*không\s+(?:thể|có quyền|có khả năng)\s+(?:truy cập|đọc|mở|xem|kiểm tra|chạy|thực thi)\b", re.IGNORECASE),
     re.compile(r"\bas\s+an\s+ai(?:\s+(?:language\s+)?model)?\b", re.IGNORECASE),
 )
 _ACTIONABLE_STRUCTURE_RE = re.compile(r"(?:`[^`]+`|(?:^|\n)\s*(?:[-*]|\d+[.)])\s+\S)", re.MULTILINE)
@@ -41,8 +42,9 @@ _TOOL_ERROR_SIGNAL_RE = re.compile(
     r"|traceback\s+\(most\s+recent\s+call\s+last\)"
     r"|(?:^|\n)\s*(?:E\s+)?(?:AssertionError|SyntaxError|TypeError|ValueError|ImportError|ModuleNotFoundError|KeyError|AttributeError|FileNotFoundError|RuntimeError|ReferenceError)\b(?::|\s*\()"
     r"|(?:^|\n)\s*(?:fatal:|command\s+failed\b|permission\s+denied\b|connection\s+timed\s+out\b|FAILED(?:\s+\(|\s+\S|\b))"
-    r"|\b\d+\s+failed\b"
-    r"|\bhttp(?:\s+status|\s+error|\s+code)?\s*(?:429|500|502|503|504)\b"
+    r"|\b[1-9]\d*\s+failed\b"
+    r"|(?:^|\n)\s*(?:error:|access is denied\b|không tìm thấy tệp|lỗi:|bị từ chối truy cập)"
+    r"|\bhttp(?:\s+status|\s+error|\s+code)?\s*[45]\d\d\b"
     r"|\berror\s+code:\s*(?:429|500|502|503|504)\b"
     r"|\btimed\s+out\b"
     r")",
@@ -222,7 +224,7 @@ def _extract_tool_result_segments(messages: list[dict[str, Any]]) -> list[str]:
 def has_tool_error_signal(messages: list[dict[str, Any]]) -> bool:
     """Return True when new tool-result blocks show a concrete failure or traceback."""
     for seg in _extract_tool_result_segments(messages):
-        if _TOOL_ERROR_SIGNAL_RE.search(seg):
+        if _TOOL_ERROR_SIGNAL_RE.search(seg.strip()):
             return True
     return False
 
@@ -527,7 +529,10 @@ def is_empty_or_refusal_response(text: Any) -> bool:
         return False
     if _ACTIONABLE_STRUCTURE_RE.search(stripped):
         return False
-    return any(pattern.search(stripped) for pattern in _REFUSAL_PATTERNS)
+    text = stripped.replace("\u2019", "'")
+    if re.search(r"[.!?]\s+\S|(?:\b(?:but|however|instead|try|nhưng|hãy|thử|nên)\b)\s+\S", text, re.I):
+        return False
+    return any(pattern.search(text) for pattern in _REFUSAL_PATTERNS)
 
 
 class StickyFallbackTracker:

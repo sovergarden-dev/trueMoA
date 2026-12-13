@@ -41,6 +41,11 @@ config_schema:
     default: 0
     label: "Minimum Healthy Advisors (Quorum)"
     description: "Set 0 (default) to require every enabled advisor to succeed. Set 1-8 on multi-advisor presets to continue when at least that many advisors respond after all retries finish."
+  preset_overrides:
+    type: list
+    default: []
+    label: "MoA preset overrides"
+    description: "Settings specific to named Hermes presets. Omitted fields inherit global values. Edit these in the True MoA settings page."
   sync_hermes_retries:
     type: boolean
     default: false
@@ -66,6 +71,16 @@ config_schema:
     default: 0
     label: "Max Retry Sleep Budget (seconds)"
     description: "Cap total wait time spent sleeping between retries. Set 0 (default) to run the full retry schedule; active in-flight advisor requests are never cut off."
+  max_elapsed_s:
+    type: number
+    default: 0
+    label: "Advisor Time Budget (seconds)"
+    description: "Limit elapsed advisor work and waits per fan-out. Zero follows the normal schedule. Late results are rejected."
+  cooldown_s:
+    type: number
+    default: 0
+    label: "Advisor Cooldown (seconds)"
+    description: "Pause an advisor after repeated failures until the next probe (0–3600 seconds, 0 disables cooldown)."
   enable_secondary_fallback:
     type: boolean
     default: false

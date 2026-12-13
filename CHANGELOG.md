@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Show effective attempt limits and advisor requirements for the inspected preset. Expand a run to compare planned retry delays, measured waits and provider retry times with individual call durations.
+- Doctor warns in English and Vietnamese when the aggregator, an enabled advisor or an active backup is absent from its provider's populated local catalog. The check preserves routing and quorum.
+- Add preset-specific settings with profile inheritance and confirmed reset in English and Vietnamese. Doctor checks model aliases, auxiliary fallback overlap, retry and cache limits, and integration compatibility.
+- Show advisor success, recovery after retries, backup calls, measured P50/P95 latency and known cost coverage in Desktop and the cache report.
+- Add an isolated, offline protection check, profile and integration health, ordered backup selection from the Hermes catalog, and advisor history with 1, 7, 30 and 90 day filters.
+- Add optional elapsed-time and cooldown budgets, provider Retry-After handling, and an interruptible countdown.
+
+### Changed
+
+- Load filtered history separately and share provider lookups within each health check. Group backup and cache settings in a collapsible section and share keyboard and Save behavior across numeric inputs.
+- Isolate offline integration scenarios so an exception in one group still allows independent checks and cleanup to run.
+- Separate decision policy, advisor execution, cache control and request delivery from Hermes hook registration.
+- Count rejected and retried advisor attempts, one-shot calls and per-worker durations. Merge daily totals incrementally and keep reading older reports.
+- Read current settings in bulk and save grouped updates with the Hermes configuration lock.
+
+### Fixed
+
+- Stop incomplete presets before Hermes can use substitute models. Recheck the selected advisors, aggregator and endpoints before delivery and refresh stale destination entries on the next request.
+- Refresh identical advisory contexts when the Hermes turn ID changes, preserving same-turn retries and valid compressed requests.
+- Keep numeric request identifiers out of denial classification. Report insufficient advisors consistently in Desktop, CLI and chat.
+- Merge preset edits under the Hermes interprocess lock so simultaneous updates and scoped resets preserve unrelated settings.
+- Stop retrying an advisor after two consecutive generic HTTP 403 responses in one run. Allow a configured backup to take over and preserve the regular schedule for transient provider signals. Report the early stop accurately in persistent and one-shot turns.
+- Ignore invalid preset fields and unusable price amounts. Reject incompatible Hermes parameter changes before installing handlers.
+- Recheck delivered advice and the current profile policy before a one-shot request can proceed. Clear stale one-shot state at the turn boundary and refuse prepared requests missing their advisory block.
+- Preserve shorter Hermes and preset timeouts when applying the advisor budget. Reserve each implicit fallback model for a single slot across retries.
+- Keep the gate active when another profile unloads, report replaced methods, and recover shared bindings on explicit re-verification.
+- Stop protected turns with unusable advisors, impossible quorum, missing guidance or a failed one-shot executor. Guard auxiliary fallback routes against aggregator substitution.
+- Invalidate advice on policy changes, retain fully recovered results and count failures separately for each replacement model.
+- Improve Vietnamese and English refusal handling, distinguish successful tool reports from failures, and align Dashboard metadata with the plugin manifest.
+
 ## [1.7.1] - 2026-11-25
 
 ### Fixed

@@ -113,7 +113,7 @@ hermes true-moa status
 
 ## Cấu hình
 
-True MoA đồng bộ 2 chiều hoàn hảo giữa giao diện Desktop (**Settings > Plugins > true-moa**), lệnh chat slash, và file `config.yaml`:
+Bạn có thể chỉnh True MoA trong **Settings → Plugins → True MoA**, bằng lệnh trong chat hoặc trong tệp `config.yaml`.
 
 | Tham số | Kiểu | Mặc định | Mô tả |
 | :--- | :---: | :---: | :--- |
@@ -123,6 +123,8 @@ True MoA đồng bộ 2 chiều hoàn hảo giữa giao diện Desktop (**Settin
 | **`custom_retries`** | `number` | `0` | Số lần thử Reference tùy chỉnh (ví dụ: `5`, `13`). Ưu tiên cao nhất khi $> 0$. Đặt `0` để dùng Sync hoặc Manual. |
 | **`block_aggregator_fallback`** | `boolean` | `true` | Chặn đứng việc auxiliary fallback dùng Aggregator trả lời thay cho Reference khi gặp lỗi/rate-limit. |
 | **`max_wait_budget_s`** | `number` | `0` | Trần tổng thời gian ngủ giữa các lần retry (giây). `0` = dùng hết thang retry. (Không hủy request đang chạy). |
+| **`max_elapsed_s`** | `number` | `0` | Giới hạn số giây cho một đợt tham vấn, tính cả thời gian gọi và chờ thử lại. Mỗi yêu cầu dùng mức thấp hơn giữa thời gian còn lại và giới hạn của Hermes hoặc của cấu hình MoA. Hệ thống loại kết quả đến muộn. Đặt 0 để tắt. |
+| **`cooldown_s`** | `number` | `0` | Tạm nghỉ 1–3600 giây khi một mô hình lỗi liên tiếp đủ `fallback_trigger_attempts` lần. Hết thời gian nghỉ, mô hình có thể được thử lại ở lượt sau. Đặt 0 để tắt. |
 | **`enable_secondary_fallback`** | `boolean` | `false` | **Tùy chọn (mặc định TẮT).** Khi Reference chính lỗi liên tiếp, gate chuyển sang Reference dự phòng cho các lượt retry còn lại; cổng vẫn giữ nguyên fail-closed. |
 | **`secondary_reference_model`** | `string` | `""` | Model dự phòng dạng `provider:model` hoặc danh sách dự phòng nhiều nấc phân tách dấu phẩy (`p1:m1, p2:m2`). Bỏ qua khi công tắc tắt hoặc chuỗi rỗng. |
 | **`fallback_trigger_attempts`** | `number` | `2` | Số lượt lỗi của Reference chính trước khi chuyển mạch (giới hạn `1..10`). |
@@ -135,11 +137,41 @@ True MoA đồng bộ 2 chiều hoàn hảo giữa giao diện Desktop (**Settin
 | **`concise_advisory`** | `boolean` | `false` | **Tùy chọn (mặc định TẮT).** Nối chỉ dẫn tĩnh 3 mục vào system prompt của Reference để giảm mạnh token output/reasoning mà không phá prefix cache. |
 | **`guard_empty_responses`** | `boolean` | `true` | Chặn câu trả lời rỗng hoặc câu từ chối thiếu dữ liệu trên HTTP 200 như một lỗi có thể thử lại. |
 | **`ladder`** | `list` | `[15, 30, 60, 60, 60]` | Mảng số giây nghỉ thủ công giữa các lần thử lại Reference (dùng khi Sync và Custom đều tắt). |
+| **`preset_overrides`** | `list` | `[]` | Danh sách các cặp `name` và `settings` trong `plugins.entries.true-moa.settings`. Mục nào chưa chỉnh riêng sẽ dùng giá trị chung. |
 
-### Thứ tự ưu tiên cấu hình:
+### Thiết lập theo hồ sơ và preset
+
+Tại **Settings → Plugins → True MoA → Áp dụng cho**, chọn **Thiết lập chung** hoặc tên một preset của Hermes. Công tắc bảo vệ nghiêm ngặt và ngôn ngữ áp dụng cho cả hồ sơ. Khi chọn preset, các thay đổi khác chỉ áp dụng cho preset đó. Nút **Dùng lại thiết lập chung** yêu cầu xác nhận trước khi xóa các thiết lập riêng. CLI và lệnh trong chat chỉnh thiết lập chung. Mục kiểm tra sức khỏe xét preset đang chọn. Ở phần thiết lập chung, mục này xét preset đang dùng hoặc preset mặc định của Hermes.
+
+Đầu trang hiển thị preset đang kiểm tra, số lần gọi tối đa thực tế, số cố vấn cần có và số đang bật. Khi chỉnh **Thiết lập chung**, phần lịch thử lại hiển thị giá trị mặc định của hồ sơ. Dùng `/true-moa status` hoặc `hermes true-moa status` để xem preset đang dùng hoặc preset mặc định. Khi thiếu cố vấn, trạng thái là **CHƯA SẴN SÀNG** ngay cả khi cả 9 điểm chặn đã hoạt động.
+
+Khi Hermes gửi lệnh `/moa` một lượt mà thiếu tên preset, True MoA đối chiếu cấu hình đã chuẩn hóa. Plugin ưu tiên preset mặc định nếu khớp, sau đó tìm một preset duy nhất trùng cấu hình. Nếu còn nhiều kết quả và preset mặc định không khớp, plugin dùng thiết lập chung của hồ sơ.
+
+### Thứ tự ưu tiên khi thử lại
+
 $$\text{custom\_retries} > 0 \;\longrightarrow\; \text{sync\_hermes\_retries: true} \;\longrightarrow\; \text{mảng ladder thủ công}$$
 
-### Reference Dự Phòng (tùy chọn, mặc định TẮT)
+### Theo dõi một lượt tham vấn
+
+Nhãn trên thanh trạng thái cho biết hồ sơ đang chọn đã sẵn sàng hay chưa. Để gọi cố vấn, chọn preset MoA trong chat hoặc dùng lệnh `/moa`. Chọn hôm nay, 7, 30 hoặc 90 ngày để xem thống kê toàn hồ sơ và tối đa 12 lượt gần nhất. Khi đổi khoảng thời gian, trang chỉ tải dữ liệu lịch sử.
+
+Mở một lượt để xem kết quả, thời lượng từng lần gọi, nguồn đo và mã HTTP nếu có. Mỗi lần thử lại hiển thị khoảng chờ dự kiến và thời gian chờ thực tế nếu đã ghi nhận. Khi `Retry-After` có giá trị dương, lịch sử hiển thị mốc thử lại do nhà cung cấp yêu cầu. Chọn **Dừng** để hủy lúc đang chờ.
+
+Mục **Kiểm tra sức khỏe** phát hiện các tên khác nhau cùng trỏ đến một mô hình trên cùng máy chủ, tuyến dự phòng trùng lặp, lịch chờ chạm ngưỡng hết hạn của Hermes, ngưỡng chuyển dự phòng vượt số lần thử và nhịp làm mới quá chậm so với thời hạn cache. Mục này cũng chỉ ra hàm Hermes đã đổi hoặc điểm đo thời gian bị mất.
+
+Mục **Đường gọi mô hình** đối chiếu chính xác mã mô hình tổng hợp, các cố vấn đang bật và các mô hình dự phòng đang dùng với danh mục đã lưu của từng nhà cung cấp. Nếu danh mục có dữ liệu nhưng thiếu một mã, Doctor sẽ cảnh báo. Hãy kiểm tra mã hoặc làm mới danh mục trong Hermes rồi chạy lại Doctor. Nhà cung cấp có thể hỗ trợ thêm mô hình ngoài danh sách. Phép kiểm tra này chạy cục bộ và bạn vẫn dùng được preset đã chọn.
+
+Khi lỗi HTTP 403 ghi rõ thiếu quyền, True MoA dừng ngay việc gọi mô hình đó. Với 403 chung chung, plugin thử lại một lần nếu lịch và ngân sách cho phép. Nếu cùng cố vấn trả 403 chung chung lần thứ hai liên tiếp, plugin chuyển sang dự phòng hợp lệ hoặc xét số cố vấn đã phản hồi. Nếu không thể đạt ngưỡng, lượt tham vấn dừng trước khi tổng hợp. Giới hạn tốc độ, yêu cầu xác minh của máy chủ trung gian, tình trạng quá tải tạm thời và chỉ dẫn Retry-After có thời gian chờ dương vẫn theo chính sách thử lại thông thường. Mỗi lượt mới và mỗi mô hình thay thế có bộ đếm riêng. Plugin dựa vào trạng thái HTTP và nội dung lỗi. Các chữ số nằm trong mã định danh yêu cầu không ảnh hưởng tới quyết định thử lại.
+
+Hãy chọn nhà cung cấp và mô hình cho từng cố vấn và cho mô hình tổng hợp. True MoA kiểm tra preset trước khi gửi, kể cả cấu hình cũ lưu một cố vấn dưới dạng đối tượng hoặc lưu danh sách dưới dạng chuỗi JSON. Lượt được bảo vệ sẽ dừng nếu thông tin mô hình còn thiếu, preset bị tắt, danh sách trống hoặc số cố vấn riêng biệt đang bật không đủ. Nếu thiếu điểm chặn sau khi nạp lại Hermes, chọn **Xác minh lại cổng**.
+
+Khi Hermes cung cấp mã lượt, True MoA lấy ý kiến mới cho mỗi lượt dù toàn bộ ngữ cảnh cố vấn giống hệt lượt trước. Trong cùng lượt, việc thử lại hoặc nén ngữ cảnh có thể dùng lại ý kiến hợp lệ. Nếu đổi mô hình hoặc địa chỉ nhà cung cấp trước khi gửi, hãy chạy lại lượt đó.
+
+Với lệnh `/moa` một lượt, True MoA kiểm tra ý kiến cố vấn sau khi Hermes chọn ngữ cảnh và sau khi xử lý yêu cầu gửi đi. Nếu ý kiến bị mất, bị sửa hoặc chính sách bảo vệ thay đổi, hệ thống dừng lượt đó. Phép kiểm tra dùng mã băm trong bộ nhớ của từng lượt. Khi bật chặn mô hình chính tự đóng vai cố vấn, mỗi mô hình dự phòng của Hermes chỉ được thay cho một vị trí trong cùng đợt tham vấn.
+
+### Cố vấn dự phòng (mặc định tắt)
+
+Mở **Thiết lập dự phòng và bộ nhớ đệm**. Dùng **Chọn từ Hermes** để thêm mô hình, sắp thứ tự bằng hai nút mũi tên rồi lưu trước khi bật dự phòng. Mỗi mô hình phải khác mô hình tổng hợp và các cố vấn đang bật. Mỗi lần chuyển sang mô hình khác, bộ đếm lỗi của vị trí đó bắt đầu lại.
 
 Khi bật `enable_secondary_fallback` và Reference chính lỗi quá `fallback_trigger_attempts` lượt, gate thay bằng `secondary_reference_model` cho các nhịp retry còn lại, đồng thời ghi sự kiện `reference_fallback_switched` vào telemetry. Các Reference khỏe vẫn được giữ lại.
 
@@ -186,7 +218,7 @@ hermes true-moa quorum 2
 <a id="architecture"></a>
 ## 9 Điểm Can Thiệp Kỹ Thuật (Seams & Guarantees)
 
-True MoA can thiệp chính xác vào 9 điểm nút trong luồng xử lý của Hermes Agent:
+Chế độ in-process kiểm tra chín điểm chặn chính dùng chung giữa các hồ sơ. Các hàm bổ trợ kiểm soát yêu cầu một lượt, lựa chọn dự phòng và đo thời gian từng cố vấn. Khi hồ sơ cuối gỡ plugin, Hermes nhận lại các hàm gốc. Khi Hermes cung cấp đủ hai hook điều phối và dự phòng, True MoA hiển thị chế độ native riêng.
 
 | Điểm can thiệp (Seam) | Quy tắc & Đảm bảo vận hành |
 | :--- | :--- |
@@ -202,39 +234,38 @@ True MoA can thiệp chính xác vào 9 điểm nút trong luồng xử lý củ
 
 ### Chạy Bộ Kiểm Thử Độc Lập
 
-Dự án đi kèm bộ kiểm thử toàn diện **71 tiêu chí bảo vệ**, kiểm tra offline hoàn toàn mà không tốn token hay gọi mạng:
+Dùng môi trường Python 3.11 trở lên để chạy các kiểm tra độc lập.
 
-```bash
-# Chuẩn bị một lần (Linux/macOS: python3.11 + .venv/bin/; Windows: py -3.11 + .venv\Scripts\)
-python3.11 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt "ruamel.yaml>=0.18,<0.19"
+````bash
+python -m pip install -r requirements-dev.txt
+python -m ruff check .
+python -m mypy true_moa tests/test_static_contract.py tests/preset_benchmark.py
+python -m pytest tests/test_static_contract.py -q -rs
+````
 
-# Kiểm tra lint, kiểu tĩnh và hợp đồng độc lập — đúng các bước CI, không cần lõi Hermes
-.venv/bin/ruff check .
-.venv/bin/mypy true_moa tests/test_static_contract.py
-.venv/bin/python -m pytest tests/test_static_contract.py -q -rs
+Chạy `python selftest.py` tại thư mục gốc plugin bằng môi trường Python đã cài Hermes và các thư viện đi kèm. Bộ kiểm thử tạo hồ sơ tạm với cấu hình cố vấn giả lập, chặn kết nối ra ngoài và dọn hồ sơ sau khi chạy. Trên Desktop, vào **Settings → Plugins → True MoA → Kiểm thử bảo vệ ngoại tuyến** để chạy cùng bộ kiểm thử.
 
-# Bộ chấp nhận trực tiếp 71 tiêu chí — cần lõi Hermes trên PYTHONPATH
-PYTHONPATH=<hermes-workspace> .venv/bin/python selftest.py
-PYTHONPATH=<hermes-workspace> .venv/bin/python -m pytest tests/ -q -rs
-```
+Chạy `python tests/http_acceptance.py` trong cùng môi trường để kiểm tra với máy chủ HTTP cục bộ dùng cổng do hệ điều hành cấp. Bộ thử bao gồm đổi địa chỉ nhà cung cấp, mã định danh yêu cầu chứa chữ số, phục hồi sau lỗi, hết thời gian chờ, luồng phản hồi bị cắt, nhiều hồ sơ chạy đồng thời và hai tiến trình lưu preset xen kẽ. Nút kiểm thử ngoại tuyến trên Desktop chạy riêng với kết nối mạng bị chặn.
 
-`<hermes-workspace>` là thư mục chứa `hermes_cli/` và `agent/`. Bộ trực tiếp còn cần `ruamel.yaml` vì lõi Hermes import module này lúc khởi động; package được cài ở trên vì đó là phụ thuộc của lõi, không phải của plugin.
-
-GitHub Actions chạy `ruff check .`, `mypy` và `tests/test_static_contract.py` trên cả Linux lẫn Windows (`Python 3.11` & `3.14`) — CI không thu thập bộ trực tiếp nên không có bài nào bị bỏ qua. Ở máy local, `pytest tests/` khi thiếu `PYTHONPATH` sẽ bỏ qua bài chấp nhận trực tiếp kèm lý do rõ ràng; các bài hợp đồng vẫn chạy.
-
-Kết quả chuẩn của bộ trực tiếp:
-```text
-...
-all 71 guarantees held — recovery validation passed
-```
+CI kiểm tra hợp đồng trên Python 3.11 và 3.14 ở Linux và Windows. Một tác vụ riêng chạy cả hai bộ kiểm thử tích hợp với mã nguồn Hermes 0.23.2 và 1.0.2 trên Python 3.14. Kết quả phân biệt ca đạt, lỗi và bỏ qua. Hai ca tích hợp native chỉ chạy khi Hermes cung cấp đủ hai API điều phối.
 
 ---
 
+### Kiểm thử dài hạn và so sánh preset
+
+Chạy `python tests/soak.py` để mô phỏng 3.000 lượt liên tiếp. Lệnh `python tests/desktop_acceptance.py` kiểm tra trực tiếp giao diện Electron trong một hồ sơ tạm và cần bản Hermes Desktop đã biên dịch.
+
+Lệnh `python tests/preset_benchmark.py --questions` xuất 16 câu hỏi Việt–Anh về số học, suy luận, trích xuất dữ liệu và đọc mã. Lệnh `python tests/preset_benchmark.py --score results.jsonl` chấm câu trả lời đã ghi theo từng preset hoặc cố vấn. Mỗi nhóm cần đủ 16 câu, kể cả lượt lỗi. Kết quả gồm điểm theo nhóm câu hỏi, câu sai, độ trễ P50/P95 và chi phí có dữ liệu. [Định dạng tệp kết quả](CONTRIBUTING.md#comparing-presets-and-advisors)
+
 ## Bảo mật & Quyền riêng tư
 
-True MoA duy trì tệp nhật ký viễn trắc chỉ thêm (append-only) tại `<HERMES_HOME>/plugin-data/true-moa/reports/gate-YYYYMMDD.jsonl` (tách biệt khỏi thư mục mã nguồn plugin để không làm biến động dấu vân tay môi trường PM của Hermes):
-- Chỉ ghi nhận: nhãn thời gian, tên sự kiện, nhãn slot model, số lần thử và thời gian chờ.
+Mục **Hiệu quả cố vấn** và lệnh `/true-moa cache` hiển thị số liệu của cả hồ sơ. Mỗi lần plugin gọi một cố vấn được tính là một lần thử. Hermes có thể gửi nhiều yêu cầu HTTP trong lần đó. Tỷ lệ thành công chỉ tính các lần có kết quả đã phân loại. Tỷ lệ phục hồi cho biết bao nhiêu đợt đã thử lại và kết thúc với đủ số cố vấn yêu cầu. P50 và P95 lấy theo thứ hạng ở mốc 50% và 95% của các lần đo riêng từng cố vấn. Các bản ghi ước lượng theo nhóm hoặc thiếu nguồn đo được loại khỏi hai chỉ số này.
+
+Chi phí cố vấn cộng các khoản USD có giá từ Hermes. Giao diện đánh dấu giá ước tính và lượt đã bao gồm trong gói. Ví dụ, `1/2 có giá` nghĩa là chỉ một trong hai lần gọi có dữ liệu giá. Tổng này chỉ tính các cố vấn.
+
+True MoA duy trì tệp nhật ký viễn trắc chỉ thêm (append-only) tại `<HERMES_HOME>/plugin-data/true-moa/reports/gate-YYYYMMDD.jsonl` (tách biệt khỏi thư mục mã nguồn plugin để không làm biến động dấu vân tay môi trường PM của Hermes).
+
+- Mỗi bản ghi gồm các thông tin kỹ thuật như mã tham vấn ngẫu nhiên, thời điểm, tên sự kiện, mô hình, lần thử, kết quả, mã HTTP, số token và thời lượng. Hệ thống cộng dồn theo ngày trong bộ nhớ và tiếp tục đọc được nhật ký cũ.
 - **Tuyệt đối KHÔNG BAO GIỜ ghi nhận:** Nội dung prompt của người dùng, văn bản phản hồi, hay khóa API/token xác thực.
 - Thư mục nhật ký được chặn bởi `.gitignore` để bảo vệ dữ liệu người dùng khi triển khai.
 

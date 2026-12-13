@@ -13,6 +13,34 @@ normalize_language = state.normalize_language
 
 MESSAGES: dict[str, dict[str, str]] = {
     "en": {
+        "doctor_alias": "{models} resolve to the same endpoint and model. Choose independent advisors.",
+        "doctor_aux_conflict": "Hermes fallback {models} overlaps the acting model or an advisor. Edit auxiliary.moa_reference.fallback_chain.",
+        "doctor_budget": "Scheduled waits of {wait:g}s meet or exceed the Hermes inactivity timeout of {timeout:g}s. Reduce the schedule or set a shorter advisor budget. The plugin sends heartbeats while waiting.",
+        "doctor_cache_disabled": "Hermes prompt caching is off. Disable advisor keepalive or enable caching in Hermes.",
+        "doctor_cache_gap": "The {gap}s refresh interval reaches the configured {ttl}s cache lifetime. Shorten keepalive.",
+        "doctor_changed": "Hermes integration changed at {names}. Re-verify the gate and check the installed Hermes version.",
+        "doctor_unknown_preset": "This preset is unavailable. Refresh the preset list.",
+        "doctor_fix_backup": "Choose different backup models or disable failover.",
+        "doctor_unreachable": "The backup requires {threshold} failures, but the schedule allows only {attempts} calls. Increase attempts or lower the threshold.",
+        "doctor_health_ready": "No routing conflicts detected.",
+        "doctor_routes": "Model routing",
+        "doctor_catalog_aggregator": "Aggregator {models} is absent from the provider's saved catalog. Check the model ID or refresh the catalog in Hermes.",
+        "doctor_catalog_advisor": "Advisor IDs missing from the saved catalog include {models}. Check the IDs or refresh the catalog in Hermes.",
+        "doctor_catalog_backup": "Backup IDs missing from the saved catalog include {models}. Check the IDs or refresh the catalog in Hermes.",
+        "insufficient_advisors": "Too few enabled advisors for the requested quorum",
+        "duplicate_advisors": "The same advisor appears more than once",
+        "aggregator_collision": "An advisor matches the acting model",
+        "invalid_route": "Set a provider and model for the aggregator and each advisor in Hermes.",
+        "policy_changed": "The preset, route or protection policy changed. Run the turn again.",
+        "missing_guidance": "No usable advice reached the main request",
+        "inactive_gate": "Integration incomplete. Re-verify True MoA.",
+        "advisor_batch": "The advisor batch could not complete",
+        "elapsed_budget": "Advisor time budget exhausted",
+        "quorum_impossible": "{required} required, {available} active. Enable more advisors or lower the minimum.",
+        "fb_conflict": "Choose a backup different from the acting model and the active advisors.",
+        "fb_required": "Choose a backup before enabling failover.",
+        "settings_invalid": "Check the value of {field} and try again.",
+        "save_failed": "Settings could not be saved. Check write permissions and try again.",
         "usage": (
             "usage: /true-moa on | off | status | smart | cache | retry | report | doctor | "
             "lang [en | vi] | ladder [sync | custom <N> | <s1,s2,...>] | "
@@ -22,6 +50,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "lang_set": "True MoA language set to English (en).",
         "lang_invalid": "usage: /true-moa lang [en | vi]",
         "status_armed": "ARMED",
+        "status_not_ready": "NOT READY",
         "status_standby": "STANDBY (stock fail-open)",
         "status_uninstalled": "NOT INSTALLED",
         "status_mode_native": "native hooks",
@@ -39,6 +68,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "status_block": (
             "True MoA — {headline}\n"
             "  language        English (en)\n"
+            "  preset          {preset} · {available} active advisors · {required} required\n"
             "  core            {core_version} (requires {target_core})\n"
             "  gate            v{plugin_version} · {mode_tag}: {wrapped}\n"
             "  retry schedule  {ladder} → halt{budget_label} [{source}: {attempts} attempts]\n"
@@ -84,8 +114,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "quorum_range": "quorum count must be between 1 and 8 (or `all`)",
         "quorum_set": "true-moa quorum set: requires at least {count} healthy advisor(s) after retries.",
         "progress_retry": "Waiting {delay:g}s to retry {models} (attempt {attempt}/{total})",
+        "progress_retry_after": "Provider requested a wait of {delay:g}s for {models} (retry {attempt}/{total}). Use Stop to cancel.",
         "progress_switched": "Switched failed advisor to backup {secondary}",
         "outage_ladder_exhausted": " (True MoA ladder={ladder} exhausted)",
+        "outage_forbidden": " (repeated HTTP 403 from an advisor. Check model access and provider settings)",
         "outage_budget_reached": " (True MoA sleep budget reached)",
         "outage_message": (
             "MoA reference outage: {names} failed {attempts} attempt(s) over {waited:.0f}s{ladder_desc}. "
@@ -156,10 +188,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "doctor_warn_opt_degraded": "Native optimization seams unavailable ({error}) — adaptive fan-out, chunked trim, and concise mode are inactive",
         "cache_none": "none",
         "cache_model_row": "    · {label}  {calls} call(s) · hit {hit_pct:.1f}% · avg out {avg_out:,} · {latency_ms}ms · {diag}",
+        "cost_included": "included",
+        "cost_estimated": "estimated {price}",
         "cache_empty": "True MoA Reference Cache Telemetry ({days} day(s)): no per-reference calls recorded yet. Run any MoA turn to collect live prefix-cache metrics.",
         "cache_report": (
             "True MoA Reference Cache Telemetry ({days} day(s))\n"
             "  calls           {calls} logged · {adaptive_skips} skipped by adaptive fan-out · {sticky_reused} warm backup reuses\n"
+            "  advisors        success {success} · P50 / P95 {latency} · backup attempts {backups} · recovered after retry {recovery}\n"
+            "  advisor cost    {price} · {priced}/{calls} priced\n"
             "  cache hit rate  {hit_pct:.1f}% ({cache_read:,} read / {prompt_total:,} prompt tokens · uncached {input_tokens:,} · write {cache_write:,})\n"
             "  prefix match    {prefix_pct:.1f}% avg prefix similarity across consecutive calls · avg latency {latency_ms}ms\n"
             "  output tokens   {output_tokens:,} total · avg {avg_out:,}/call (reasoning {reasoning_pct:.1f}%)\n"
@@ -170,6 +206,34 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "vi": {
+        "doctor_alias": "{models} cùng trỏ tới một máy chủ và mô hình. Hãy chọn các cố vấn độc lập.",
+        "doctor_aux_conflict": "Dự phòng {models} của Hermes trùng mô hình chính hoặc cố vấn. Kiểm tra auxiliary.moa_reference.fallback_chain.",
+        "doctor_budget": "Lịch nghỉ {wait:g} giây bằng hoặc vượt ngưỡng chờ {timeout:g} giây của Hermes. Hãy rút ngắn lịch hoặc giới hạn thời gian tham vấn. Plugin gửi tín hiệu duy trì trong lúc chờ.",
+        "doctor_cache_disabled": "Hermes đang tắt bộ nhớ đệm prompt. Hãy tắt nhịp giữ ấm cố vấn hoặc bật bộ nhớ đệm trong Hermes.",
+        "doctor_cache_gap": "Nhịp giữ ấm {gap} giây bằng hoặc dài hơn thời hạn cache {ttl} giây. Hãy giảm khoảng chờ.",
+        "doctor_changed": "Tích hợp Hermes đã thay đổi tại {names}. Hãy xác minh lại cổng và kiểm tra phiên bản Hermes.",
+        "doctor_unknown_preset": "Không tìm thấy cấu hình này. Hãy tải lại danh sách preset.",
+        "doctor_fix_backup": "Hãy đổi mô hình dự phòng hoặc tắt chuyển đổi.",
+        "doctor_unreachable": "Cần {threshold} lần lỗi để chuyển dự phòng nhưng lịch chỉ có {attempts} lần gọi. Hãy tăng số lần gọi hoặc hạ ngưỡng chuyển.",
+        "doctor_health_ready": "Các mô hình có đường gọi riêng.",
+        "doctor_routes": "Đường gọi mô hình",
+        "doctor_catalog_aggregator": "Mô hình tổng hợp {models} chưa có trong danh mục đã lưu của nhà cung cấp. Hãy kiểm tra mã mô hình hoặc làm mới danh mục trong Hermes.",
+        "doctor_catalog_advisor": "Các cố vấn sau chưa có trong danh mục đã lưu của nhà cung cấp. Hãy kiểm tra {models} hoặc làm mới danh mục trong Hermes.",
+        "doctor_catalog_backup": "Các mô hình dự phòng sau chưa có trong danh mục đã lưu của nhà cung cấp. Hãy kiểm tra {models} hoặc làm mới danh mục trong Hermes.",
+        "insufficient_advisors": "Số cố vấn đang bật thấp hơn ngưỡng yêu cầu",
+        "duplicate_advisors": "Có cố vấn bị trùng trong cấu hình",
+        "aggregator_collision": "Cố vấn trùng với mô hình tổng hợp",
+        "invalid_route": "Hãy chọn nhà cung cấp và mô hình cho từng cố vấn và mô hình tổng hợp trong Hermes.",
+        "policy_changed": "Preset, đường gọi hoặc thiết lập bảo vệ đã đổi. Hãy chạy lại lượt này.",
+        "missing_guidance": "Yêu cầu gửi mô hình chính thiếu ý kiến cố vấn hợp lệ",
+        "inactive_gate": "Thiếu điểm chặn. Hãy xác minh lại True MoA.",
+        "advisor_batch": "Lỗi khi gọi nhóm cố vấn",
+        "elapsed_budget": "Đã hết thời gian dành cho cố vấn",
+        "quorum_impossible": "Cần {required} cố vấn, đang bật {available}. Hãy bật thêm cố vấn hoặc giảm ngưỡng.",
+        "fb_conflict": "Chọn mô hình dự phòng khác mô hình tổng hợp và các cố vấn đang bật.",
+        "fb_required": "Hãy chọn mô hình dự phòng trước khi bật chuyển đổi.",
+        "settings_invalid": "Kiểm tra lại giá trị {field} rồi lưu lại.",
+        "save_failed": "Lưu cài đặt thất bại. Hãy kiểm tra quyền ghi rồi thử lại.",
         "usage": (
             "cú pháp: /true-moa on | off | status | smart | cache | retry | report | doctor | "
             "lang [en | vi] | ladder [sync | custom <N> | <s1,s2,...>] | "
@@ -179,6 +243,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "lang_set": "Đã chuyển ngôn ngữ True MoA sang Tiếng Việt (vi).",
         "lang_invalid": "cú pháp: /true-moa lang [en | vi]",
         "status_armed": "ĐANG BẬT (Bảo vệ nghiêm ngặt)",
+        "status_not_ready": "CHƯA SẴN SÀNG",
         "status_standby": "TẠM TẮT (Mặc định fail-open)",
         "status_uninstalled": "CHƯA KÍCH HOẠT",
         "status_mode_native": "hook chính thức",
@@ -196,6 +261,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "status_block": (
             "True MoA — {headline}\n"
             "  ngôn ngữ        Tiếng Việt (vi)\n"
+            "  preset          {preset} · đang bật {available} cố vấn · cần {required}\n"
             "  lõi hermes      {core_version} (yêu cầu {target_core})\n"
             "  cổng bảo vệ     v{plugin_version} · {mode_tag}: {wrapped}\n"
             "  lịch thử lại    {ladder} → dừng{budget_label} [{source}: {attempts} lần gọi]\n"
@@ -241,8 +307,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "quorum_range": "số cố vấn tối thiểu phải từ 1 đến 8 (hoặc `all`)",
         "quorum_set": "Đã đặt ngưỡng cố vấn: yêu cầu tối thiểu {count} cố vấn phản hồi khỏe sau khi thử lại.",
         "progress_retry": "Đang chờ {delay:g}s để thử lại {models} (lần {attempt}/{total})",
+        "progress_retry_after": "Nhà cung cấp yêu cầu chờ thêm {delay:g} giây cho {models} (thử lại {attempt}/{total}). Chọn Dừng để hủy.",
         "progress_switched": "Đã chuyển cố vấn lỗi sang mô hình dự phòng {secondary}",
         "outage_ladder_exhausted": " (đã hết thang thử True MoA={ladder})",
+        "outage_forbidden": " (cố vấn trả HTTP 403 liên tiếp. Hãy kiểm tra quyền dùng mô hình và cấu hình nhà cung cấp)",
         "outage_budget_reached": " (đã chạm trần thời gian chờ True MoA)",
         "outage_message": (
             "Gián đoạn cố vấn MoA: {names} thất bại sau {attempts} lần thử trong {waited:.0f}s{ladder_desc}. "
@@ -313,10 +381,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "doctor_warn_opt_degraded": "Không thể gắn 2 điểm chặn tối ưu dưới native hooks ({error}) — điều phối thích ứng, cắt theo lô và chế độ cô đọng chưa hoạt động",
         "cache_none": "chưa có",
         "cache_model_row": "    · {label}  {calls} lượt · trúng cache {hit_pct:.1f}% · TB {avg_out:,} token · {latency_ms}ms · {diag}",
+        "cost_included": "đã bao gồm",
+        "cost_estimated": "ước tính {price}",
         "cache_empty": "Thống kê cache cố vấn True MoA ({days} ngày): chưa ghi nhận cuộc gọi cố vấn nào. Hãy chạy một lượt MoA để thu thập số liệu cache thực tế.",
         "cache_report": (
             "Thống kê cache & chi phí cố vấn True MoA ({days} ngày)\n"
             "  lượt gọi        {calls} đã gọi · bỏ qua {adaptive_skips} lượt thừa · dùng lại dự phòng ấm {sticky_reused} lần\n"
+            "  cố vấn          thành công {success} · P50 / P95 {latency} · gọi dự phòng {backups} · phục hồi sau thử lại {recovery}\n"
+            "  chi phí cố vấn  {price} · {priced}/{calls} lượt có giá\n"
             "  tỷ lệ cache     {hit_pct:.1f}% ({cache_read:,} cache read / {prompt_total:,} tổng prompt · uncached {input_tokens:,} · ghi {cache_write:,})\n"
             "  khớp prefix     TB {prefix_pct:.1f}% giữa các lượt liên tiếp · độ trễ TB {latency_ms}ms\n"
             "  output token    tổng {output_tokens:,} · TB {avg_out:,}/lượt (reasoning {reasoning_pct:.1f}%)\n"
