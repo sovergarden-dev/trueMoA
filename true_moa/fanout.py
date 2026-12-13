@@ -178,14 +178,17 @@ def _run_gated_fanout(
     }
     reserved.update({str(slot.get("model", "")).strip().casefold(): slot for slot in decision.slots})
     attempt = 0
+    dispatched = 0
+    calls_per_slot = [0] * decision.total_slots
+    retry_calls = 0
     started = time.monotonic()
 
     while True:
         if decision.deadline is not None and time.monotonic() >= decision.deadline:
             if on_failure_purge is not None:
                 on_failure_purge()
-            report.event("reference_outage", turn=turn, preset=preset_name, failed=["elapsed_budget"], attempts=attempt)
-            raise MoaReferenceOutage(("elapsed_budget",), attempt, time.monotonic() - started, budget_capped=True)
+            report.event("reference_outage", turn=turn, preset=preset_name, failed=["elapsed_budget"], attempts=dispatched)
+            raise MoaReferenceOutage(("elapsed_budget",), dispatched, time.monotonic() - started, budget_capped=True)
         if _is_interrupted(agent):
             if on_failure_purge is not None:
                 on_failure_purge()
@@ -213,9 +216,9 @@ def _run_gated_fanout(
         except Exception as exc:
             if on_failure_purge:
                 on_failure_purge()
-            report.event("reference_outage", preset=preset_name, turn=turn, attempts=attempt + 1,
+            report.event("reference_outage", preset=preset_name, turn=turn, attempts=dispatched + 1,
                          failed=["advisor_batch"], error_type=type(exc).__name__)
-            raise MoaReferenceOutage(("advisor_batch",), attempt + 1, time.monotonic() - started) from exc
+            raise MoaReferenceOutage(("advisor_batch",), dispatched + 1, time.monotonic() - started) from exc
         batch_ms = round((time.monotonic() - batch_start) * 1000)
 
         if _is_interrupted(agent, batch_outputs):
@@ -227,6 +230,8 @@ def _run_gated_fanout(
         guard_empty = bool(config.get("guard_empty_responses", True))
         batch_items: list[tuple[str, str, Any, bool]] = []
         delays: dict[int, float] = {}
+        batch_called = False
+        retry_batch = False
         for slot_idx, slot, out in zip(before, batch_slots, batch_outputs, strict=True):
             lbl, txt, acct = out
             sample = batch.samples.get(id(slot), attempts.Sample())
@@ -242,16 +247,24 @@ def _run_gated_fanout(
                 guard_empty=guard_empty,
                 preset_name=preset_name,
             )
-            if slot in active:
+            if slot in active and txt != "[failed: true_moa_context_limit]":
+                batch_called = True
+                calls_per_slot[slot_idx] += 1
+                retry = calls_per_slot[slot_idx] > 1
+                retry_calls += int(retry)
+                outcome = "empty" if rejected_empty else "failed" if item_fail else "ok"
+                if sample.late:
+                    outcome = "late"
                 _emit_reference_telemetry(
                     preset_name=preset_name, slot_idx=slot_idx, output=out, ref_messages=ref_messages or [],
                     latency_ms=sample.elapsed_ms if sample.elapsed_ms is not None else batch_ms,
                     measured=sample.elapsed_ms is not None, facade_id=id(progress_owner) if progress_owner else 0,
-                    outcome="empty" if rejected_empty else "failed" if item_fail else "ok",
-                    turn=turn, attempt=attempt + 1, status_code=sample.status_code,
+                    outcome=outcome, retry_batch=retry and not retry_batch,
+                    turn=turn, attempt=calls_per_slot[slot_idx], status_code=sample.status_code,
                     backup=slot != decision.primary_slots[slot_idx],
                 )
-                if decision.cooldown_s:
+                retry_batch = retry_batch or retry
+                if decision.cooldown_s and not sample.late:
                     if not item_fail:
                         attempts.cooldowns.update(_slot_identity(slot), 0)
                     elif decision.failures[slot_idx] + 1 >= decision.fallback_trigger:
@@ -261,9 +274,11 @@ def _run_gated_fanout(
                 batch_items.append((lbl, sentinel_txt, (lbl, sentinel_txt, acct), True))
             else:
                 batch_items.append((lbl, txt, out, item_fail))
+        dispatched += int(batch_called)
         step = decision.evaluate_batch(batch_items, attempt_num=attempt + 1, retry_delays=delays)
         if step["action"] != "retry":
-            report.event("advisor_turn", preset=preset_name, turn=turn, attempts=attempt + 1,
+            report.event("advisor_turn", preset=preset_name, turn=turn, attempts=dispatched, rounds=attempt + 1,
+                         retry_calls=retry_calls,
                          healthy=sum(item is not None for item in decision.resolved), total=decision.total_slots,
                          outcome="halt" if step["action"] == "abort" else "quorum" if step["quorum"] else "accepted",
                          elapsed_ms=round((time.monotonic() - started) * 1000))
@@ -291,7 +306,7 @@ def _run_gated_fanout(
             forbidden = bool(step.get("forbidden"))
             outage = {
                 "labels": effective_labels,
-                "attempts": attempt + 1,
+                "attempts": dispatched,
                 "waited_s": round(waited, 1),
                 "preset": preset_name,
                 "budget_capped": budget_capped,
@@ -306,18 +321,18 @@ def _run_gated_fanout(
                 "reference_outage",
                 turn=turn, preset=preset_name,
                 failed=effective_labels,
-                attempts=attempt + 1,
+                attempts=dispatched,
                 waited_s=round(waited, 1),
                 budget_capped=budget_capped,
             )
             logger.error(
                 "true-moa: reference outage holds the turn — %s failed %d attempt(s) over %.0fs%s",
-                ", ".join(effective_labels), attempt + 1, waited,
-                " (retry-sleep budget reached)" if budget_capped else "",
+                ", ".join(effective_labels), dispatched, waited,
+                " (budget reached)" if budget_capped else "",
             )
             raise MoaReferenceOutage(
                 tuple(effective_labels),
-                attempt + 1,
+                dispatched,
                 waited,
                 ladder=list(decision.ladder),
                 budget_capped=budget_capped,
@@ -325,6 +340,8 @@ def _run_gated_fanout(
             )
 
         attempt += 1
+        if not batch_called and not step["delay_s"]:
+            continue
         sleep_state = _wait_for_retry(decision, step, attempt, turn, agent, progress_owner, i18n.active_language(config))
         if sleep_state == "disabled":
             logger.warning("true-moa: gate disabled during reference retry — standing down")
@@ -350,7 +367,7 @@ def _wait_for_retry(
     retry_after = float(step.get("retry_after_s", 0))
     failed = list(step["failed"])
     total = len(decision.ladder)
-    report.event("reference_retry", turn=turn, preset=decision.preset_name, failed=failed, attempt=attempt,
+    report.event("reference_retry", turn=turn, preset=decision.preset_name, failed=failed, attempt=attempt, scheduled=True,
                  delay_s=delay, retry_after_s=retry_after)
     logger.warning("true-moa: reference %s failed — retry %d/%d in %.0fs (aggregator held)",
                    ", ".join(failed), attempt, total, delay)
@@ -376,7 +393,8 @@ def _wait_for_retry(
 
 def _emit_reference_telemetry(
     *, preset_name: str, slot_idx: int, output: tuple[str, str, Any], ref_messages: list[dict[str, Any]],
-    latency_ms: int, measured: bool, facade_id: int, outcome: str, turn: str, attempt: int, status_code: int | None, backup: bool,
+    latency_ms: int, measured: bool, facade_id: int, outcome: str, turn: str, attempt: int, status_code: int | None,
+    backup: bool, retry_batch: bool,
 ) -> None:
     scope_key = f"{preset_name}:f{facade_id}" if facade_id else preset_name
     lbl, _, acct = output
@@ -404,7 +422,7 @@ def _emit_reference_telemetry(
         scope_key=scope_key,
     )
     price = report.known_price(getattr(acct, "cost_status", None), getattr(acct, "cost_usd", None))
-    report.event("reference_call", **tel, turn=turn, attempt=attempt, outcome=outcome, backup=backup,
+    report.event("reference_call", **tel, turn=turn, attempt=attempt, outcome=outcome, backup=backup, retry_batch=retry_batch,
                  status_code=status_code, latency_source="worker" if measured else "batch", **price)
 
 

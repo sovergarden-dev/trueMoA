@@ -9,13 +9,18 @@ remains clean across every turn. No prompt text, no message bodies, no credentia
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import logging
 import math
-import shutil
+import os
+import stat
+import tempfile
 import threading
 import time
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
+from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -40,55 +45,119 @@ def resolve_report_dir(*, ignore_override: bool = False) -> Path:
     return state.plugin_data_root() / "reports"
 
 
+def _log_date(path: Path) -> datetime.date | None:
+    if not path.name.startswith("gate-") or path.suffix != ".jsonl":
+        return None
+    digits = path.stem[5:]
+    if len(digits) != 8 or not digits.isascii() or not digits.isdecimal():
+        return None
+    try:
+        return datetime.date(int(digits[:4]), int(digits[4:6]), int(digits[6:]))
+    except ValueError:
+        return None
+
+
+def _regular(path: Path, *, directory: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+
+
+def _report_lock(directory: Path) -> Any:
+    try:
+        from hermes_cli.plugins_state import _locked_plugin_state
+    except ImportError:
+        return nullcontext()
+    return _locked_plugin_state(directory)
+
+
+def _merge_legacy(source: Path, dest: Path) -> None:
+    # A committed prefix survives an interrupted unlink and later appends.
+    existing = os.path.lexists(dest)
+    if existing and not _regular(dest):
+        raise OSError(f"Not a regular report: {dest}")
+    source_stat = source.stat()
+    digest = hashlib.sha256()
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as output:
+            temp = Path(output.name)
+            end = b""
+            with source.open("rb") as old:
+                while chunk := old.read(65536):
+                    output.write(chunk)
+                    digest.update(chunk)
+                    end = chunk[-1:]
+            if end and end != b"\n":
+                output.write(b"\n")
+                digest.update(b"\n")
+            if existing:
+                with dest.open("rb") as current:
+                    prefix = hashlib.sha256()
+                    remaining = output.tell()
+                    while remaining and (part := current.read(min(65536, remaining))):
+                        prefix.update(part)
+                        remaining -= len(part)
+                    if remaining or prefix.digest() != digest.digest():
+                        current.seek(0)
+                    while chunk := current.read(65536):
+                        output.write(chunk)
+                        digest.update(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, dest)
+        with dest.open("rb") as saved:
+            verified = hashlib.file_digest(saved, "sha256").digest() == digest.digest()
+        latest = source.lstat()
+        if not verified or not os.path.samestat(source_stat, latest) or (latest.st_size, latest.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+            raise OSError(f"Legacy report changed or verification failed: {source}")
+        source.unlink()
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
 def migrate_legacy_reports(legacy_dir: Path | None = None, target_dir: Path | None = None) -> int:
-    """Evacuate legacy ``plugins/true-moa/reports`` JSONL files into ``plugin-data/true-moa/reports``."""
+    """Transfer only dated report files, keeping any unrelated files in place."""
     global _legacy_reports_checked
     default_paths = legacy_dir is None and target_dir is None
     if default_paths and _legacy_reports_checked:
         return 0
-    src_dir = legacy_dir if legacy_dir is not None else (state.PLUGIN_DIR / "reports")
+    src_dir = legacy_dir if legacy_dir is not None else state.PLUGIN_DIR / "reports"
     dst_dir = target_dir if target_dir is not None else resolve_report_dir(ignore_override=True)
+    moved = 0
     with _lock:
-        if default_paths and _legacy_reports_checked:
-            return 0
-        if not src_dir.exists() or not src_dir.is_dir():
+        try:
+            if _regular(src_dir, directory=True) and src_dir.resolve() != dst_dir.resolve():
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                if not _regular(dst_dir, directory=True):
+                    return 0
+                with _report_lock(dst_dir):
+                    if not _regular(src_dir, directory=True):
+                        return 0
+                    for item in sorted(src_dir.iterdir()):
+                        if _log_date(item) and _regular(item):
+                            _merge_legacy(item, dst_dir / item.name)
+                            moved += 1
+                    if not any(src_dir.iterdir()):
+                        src_dir.rmdir()
             if default_paths:
                 _legacy_reports_checked = True
-            return 0
-        try:
-            if src_dir.resolve() == dst_dir.resolve():
-                if default_paths:
-                    _legacy_reports_checked = True
-                return 0
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            moved = 0
-            for item in sorted(src_dir.iterdir()):
-                if not item.is_file():
-                    continue
-                if item.name.startswith("gate-") and item.name.endswith(".jsonl"):
-                    dest = dst_dir / item.name
-                    if not dest.exists():
-                        shutil.move(str(item), str(dest))
-                    else:
-                        content = item.read_text(encoding="utf-8", errors="replace")
-                        if content:
-                            with dest.open("a", encoding="utf-8") as fh:
-                                fh.write(content if content.endswith("\n") else content + "\n")
-                        item.unlink(missing_ok=True)
-                    moved += 1
-                else:
-                    item.unlink(missing_ok=True)
-            shutil.rmtree(src_dir, ignore_errors=True)
-            if default_paths and not src_dir.exists():
-                _legacy_reports_checked = True
-            return moved
         except OSError as exc:
             logger.warning("true-moa: could not migrate legacy reports (%s)", exc)
-            return 0
+    return moved
 
 
 def _path_for(report_dir: Path, when: float) -> Path:
     return report_dir / f"gate-{time.strftime('%Y%m%d', time.localtime(when))}.jsonl"
+
+
+def _first_day(today: datetime.date, days: int) -> datetime.date:
+    return today - datetime.timedelta(days=days - 1)
 
 
 def _prune_expired(report_dir: Path, now: float) -> None:
@@ -98,17 +167,10 @@ def _prune_expired(report_dir: Path, now: float) -> None:
     if _last_pruned_key == prune_key or RETENTION_DAYS <= 0:
         return
     _last_pruned_key = prune_key
-    cutoff = datetime.datetime.fromtimestamp(now).date() - datetime.timedelta(days=RETENTION_DAYS)
-    for path in report_dir.glob("gate-*.jsonl"):
-        stem = path.stem
-        date_part = stem[5:] if stem.startswith("gate-") else ""
-        if len(date_part) != 8 or not date_part.isdigit():
-            continue
-        try:
-            file_date = datetime.date(int(date_part[:4]), int(date_part[4:6]), int(date_part[6:8]))
-        except ValueError:
-            continue
-        if file_date < cutoff:
+    cutoff = _first_day(datetime.datetime.fromtimestamp(now).date(), RETENTION_DAYS)
+    for path in report_dir.glob("gate-????????.jsonl"):
+        day = _log_date(path)
+        if day and day < cutoff and _regular(path):
             try:
                 path.unlink()
             except OSError:
@@ -136,40 +198,73 @@ def event(name: str, **fields: Any) -> None:
     try:
         with _lock:
             active_dir.mkdir(parents=True, exist_ok=True)
-            _prune_expired(active_dir, now)
-            with _path_for(active_dir, now).open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            lock = _report_lock(active_dir) if not _legacy_reports_checked and REPORT_DIR is None else nullcontext()
+            with lock:
+                _prune_expired(active_dir, now)
+                with _path_for(active_dir, now).open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
     except OSError as exc:
         logger.debug("true-moa: report write failed: %s", exc)
 
 
+def _parse_event(line: bytes) -> dict[str, Any] | None:
+    try:
+        row = json.loads(line)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if isinstance(row, dict) and isinstance(row.get("event"), str) and row["event"]:
+        return row
+    return None
+
+
+def _reverse_events(path: Path) -> Iterator[dict[str, Any]]:
+    with path.open("rb") as stream:
+        position = stream.seek(0, os.SEEK_END)
+        fragments: list[bytes] = []
+        complete = False
+        while position:
+            size = min(65536, position)
+            position -= size
+            stream.seek(position)
+            pieces = stream.read(size).split(b"\n")
+            for piece in reversed(pieces[1:]):
+                if complete:
+                    fragments.append(piece)
+                    row = _parse_event(b"".join(reversed(fragments)))
+                    if row is not None:
+                        yield row
+                complete = True
+                fragments.clear()
+            if complete:
+                fragments.append(pieces[0])
+        if fragments:
+            row = _parse_event(b"".join(reversed(fragments)))
+            if row is not None:
+                yield row
+
+
 def tail(limit: int = 20) -> list[dict[str, Any]]:
-    """Most recent entries, newest last. Used by `/true-moa status`."""
+    """Return the newest complete events in chronological order."""
+    if limit <= 0:
+        return []
     if REPORT_DIR is None:
         migrate_legacy_reports()
     active_dir = resolve_report_dir()
-    try:
-        files = sorted(active_dir.glob("gate-*.jsonl")) if active_dir.exists() else []
-    except OSError:
-        return []
     rows: list[dict[str, Any]] = []
-    for path in reversed(files):
+    today = datetime.date.today()
+    first = _first_day(today, RETENTION_DAYS)
+    for path in sorted(active_dir.glob("gate-????????.jsonl"), reverse=True):
+        day = _log_date(path)
+        if not day or not first <= day <= today or not _regular(path):
+            continue
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
+            for row in _reverse_events(path):
+                rows.append(row)
+                if len(rows) == limit:
+                    return rows[::-1]
         except OSError:
             continue
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                continue
-            if len(rows) >= limit:
-                return list(reversed(rows))
-    return list(reversed(rows))
+    return rows[::-1]
 
 
 _EVENTS = (
@@ -235,13 +330,18 @@ class _Totals:
     def add(self, row: dict[str, Any]) -> None:
         name = str(row.get("event", ""))
         self.recent.append(row)
-        if name in self.events:
+        if name in self.events and not (name == "reference_retry" and row.get("scheduled")):
             self.events[name] += 1
+        if name == "reference_call" and row.get("retry_batch"):
+            self.events["reference_retry"] += 1
         if name in {"advisor_turn", "reference_call", "reference_outage", "gate_interrupted", "advice_reused",
                     "reference_retry", "reference_wait"}:
             self.history.append(row)
         outcome = row.get("outcome")
-        if name == "advisor_turn" and outcome in ("accepted", "quorum", "halt") and _number(row.get("attempts")) > 1:
+        if name == "advisor_turn" and outcome in ("accepted", "quorum", "halt"):
+            retries = _number(row["retry_calls"]) if "retry_calls" in row else _number(row.get("attempts")) - 1
+            if retries <= 0:
+                return
             self.retried += 1
             if outcome in ("accepted", "quorum"):
                 self.recovered += 1
@@ -250,7 +350,7 @@ class _Totals:
         label = str(row.get("label") or row.get("model_key") or "unknown")
         model = self.models[label]
         model["calls"] += 1
-        if outcome in ("failed", "empty", "ok"):
+        if outcome in ("failed", "empty", "late", "ok"):
             model["classified"] += 1
             model["successful" if outcome == "ok" else "failed"] += 1
         if row.get("backup") is True:
@@ -329,7 +429,7 @@ class _Totals:
             if not isinstance(turn, str):
                 continue
             entry = groups.pop(turn, {"turn": turn, "calls": [], "waits": [], "outcome": "pending"})
-            entry.update({key: row[key] for key in ("utc", "preset", "attempts", "total", "healthy", "elapsed_ms") if key in row})
+            entry.update({key: row[key] for key in ("utc", "preset", "attempts", "rounds", "retry_calls", "total", "healthy", "elapsed_ms", "reason") if key in row})
             if row["event"] == "reference_call":
                 entry["calls"].append({key: row.get(key) for key in (
                     "label", "outcome", "latency_ms", "latency_source", "attempt", "status_code", "slot_index", "backup",
@@ -374,11 +474,8 @@ class _Day:
             for line in stream:
                 if not line.endswith(b"\n"):
                     break
-                try:
-                    row = json.loads(line)
-                except (ValueError, UnicodeError):
-                    row = None
-                if isinstance(row, dict):
+                row = _parse_event(line)
+                if row is not None:
                     self.totals.add(row)
                 self.offset += len(line)
         self.signature = signature
@@ -394,14 +491,15 @@ def summary(window_days: int = RETENTION_DAYS) -> dict[str, Any]:
     active_dir = resolve_report_dir()
     today = datetime.date.today()
     days = min(window_days, RETENTION_DAYS) if window_days > 0 else RETENTION_DAYS
-    first = today - datetime.timedelta(days=days - 1)
+    first = _first_day(today, days)
     totals = _Totals()
     with _lock:
         paths = sorted(active_dir.glob("gate-????????.jsonl"))
         for stale in set(_days).difference(paths):
             del _days[stale]
         for path in paths:
-            if not first.strftime("%Y%m%d") <= path.stem[5:] <= today.strftime("%Y%m%d"):
+            day_date = _log_date(path)
+            if not day_date or not first <= day_date <= today or not _regular(path):
                 continue
             day = _days.setdefault(path, _Day())
             try:

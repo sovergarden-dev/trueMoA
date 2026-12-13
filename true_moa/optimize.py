@@ -34,7 +34,9 @@ _REFUSAL_PATTERNS = (
     re.compile(r"\b(?:tôi|mình|tớ|em)?\s*không\s+(?:thể|có quyền|có khả năng)\s+(?:truy cập|đọc|mở|xem|kiểm tra|chạy|thực thi)\b", re.IGNORECASE),
     re.compile(r"\bas\s+an\s+ai(?:\s+(?:language\s+)?model)?\b", re.IGNORECASE),
 )
-_ACTIONABLE_STRUCTURE_RE = re.compile(r"(?:`[^`]+`|(?:^|\n)\s*(?:[-*]|\d+[.)])\s+\S)", re.MULTILINE)
+_REFUSAL_CLAUSE = re.compile(r"(?<=[.!?;])\s+|\n+|\s*(?:,\s*)?\b(?:but|however|instead|nhưng|tuy nhiên)\b\s*[:,]?\s+", re.I)
+_ADVICE = re.compile(r"\b(?:try|you (?:can|should)|hãy|thử|nên)\s+\S|[,—:]\s*(?:run|use|check|chạy|dùng|kiểm tra)\s+\S", re.I)
+_COURTESY = re.compile(r"(?:sorry|i(?:'m| am) sorry|xin lỗi|tôi xin lỗi|mình xin lỗi)[.!…]*", re.I)
 
 _TOOL_ERROR_SIGNAL_RE = re.compile(
     r"(?:"
@@ -85,15 +87,16 @@ def message_signatures(messages: list[dict[str, Any]]) -> tuple[tuple[str, int],
     return tuple(_message_digest_pair(m) for m in messages if isinstance(m, dict))
 
 
-def hash_messages(messages: list[dict[str, Any]]) -> str:
+def _hash_signatures(signatures: tuple[tuple[str, int], ...]) -> str:
     h = hashlib.sha256()
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        digest, _length = _message_digest_pair(m)
+    for digest, _ in signatures:
         h.update(digest.encode("ascii"))
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def hash_messages(messages: list[dict[str, Any]]) -> str:
+    return _hash_signatures(message_signatures(messages))
 
 
 class PrefixTracker:
@@ -321,10 +324,11 @@ class AdaptiveFanoutTracker:
             ),
             None,
         )
-        turn_prefix = body_msgs[: last_user + 1] if last_user is not None else body_msgs
-        turn_sig = hash_messages(turn_prefix)
-        full_sig = hash_messages(ref_messages)
-        sigs = message_signatures(body_msgs)
+        signatures = message_signatures(ref_messages)
+        sigs = signatures if body_msgs is ref_messages else signatures[:-1]
+        turn_end = last_user + 1 if last_user is not None else len(sigs)
+        full_sig = _hash_signatures(signatures)
+        turn_sig = full_sig if turn_end == len(signatures) else _hash_signatures(sigs[:turn_end])
         msg_count = len(body_msgs)
         total_chars = sum(length for _h, length in sigs)
         last_msg_hash = sigs[-1][0] if sigs else ""
@@ -363,7 +367,7 @@ class AdaptiveFanoutTracker:
                 anchor_msg = body_msgs[prev.msg_count - 1]
                 if isinstance(anchor_msg, dict):
                     tail_text = _canonical_content_text(anchor_msg.get("content"))
-                    cur_hash, cur_chars = _message_digest_pair(anchor_msg)
+                    cur_hash, cur_chars = sigs[prev.msg_count - 1]
                     if cur_chars > prev.last_msg_chars:
                         delta_msgs.append({"role": anchor_msg.get("role"), "content": tail_text[prev.last_msg_chars :]})
                     elif cur_hash != prev.last_msg_hash:
@@ -406,6 +410,10 @@ class AdaptiveFanoutTracker:
                 self._states.popitem(last=False)
 
 
+class AdvisoryContextTooLarge(ValueError):
+    """The current task would be lost before reaching the advisor."""
+
+
 class ChunkedTrimTracker:
     """Drop overflowing history in chunks and pin the surviving boundary for prefix reuse."""
 
@@ -433,8 +441,9 @@ class ChunkedTrimTracker:
         *,
         slot_key: tuple[str, str],
         target_ratio: float = 0.75,
+        advisory_instruction: str = "",
     ) -> tuple[list[dict[str, Any]], int, bool]:
-        if not messages or budget <= 0 or len(messages) != len(weights):
+        if not messages or len(messages) != len(weights):
             return messages, 0, False
         total = sum(weights)
         if total <= budget:
@@ -445,19 +454,25 @@ class ChunkedTrimTracker:
         head_weight = sum(weights[:head_count])
         n = len(messages)
 
+        def real_user(index: int) -> bool:
+            msg = messages[index]
+            return msg.get("role") == "user" and not (advisory_instruction and msg.get("content") == advisory_instruction)
+
+        task_start = next((i for i in range(n - 1, head_count - 1, -1) if real_user(i)), None)
+        if task_start is None or head_weight + sum(weights[task_start:]) > budget:
+            raise AdvisoryContextTooLarge("true_moa_context_limit")
+
         with self._lock:
             slot_pins = list(self._pins.get(slot_key) or ())
 
         if slot_pins and n - head_count > 1:
             pin_set = set(slot_pins)
             running_tail = sum(weights[head_count:])
-            for idx in range(head_count, n - 1):
+            for idx in range(head_count, min(task_start + 1, n - 1)):
                 if idx > head_count:
                     running_tail -= weights[idx - 1]
-                if n - idx < 2:
-                    break
                 if (
-                    messages[idx].get("role") == "user"
+                    real_user(idx)
                     and head_weight + running_tail <= budget
                     and self._anchor_sig(messages, idx) in pin_set
                 ):
@@ -468,22 +483,12 @@ class ChunkedTrimTracker:
 
         target = max(1, min(budget, int(budget * target_ratio)))
         start = head_count
-        remaining = n - head_count
         running_total = total
-        while remaining > 2 and running_total > target:
+        while start < task_start and (running_total > target or not real_user(start)):
             running_total -= weights[start]
             start += 1
-            remaining -= 1
-            while remaining > 2 and messages[start].get("role") == "assistant":
-                running_total -= weights[start]
-                start += 1
-                remaining -= 1
-        while remaining > 1 and messages[start].get("role") == "assistant":
-            running_total -= weights[start]
-            start += 1
-            remaining -= 1
 
-        if start < n - 1 and messages[start].get("role") == "user":
+        if start < n - 1:
             anchor = self._anchor_sig(messages, start)
             with self._lock:
                 dq = self._pins.pop(slot_key, None)
@@ -527,12 +532,16 @@ def is_empty_or_refusal_response(text: Any) -> bool:
         return True
     if len(stripped) > _EMPTY_OR_REFUSAL_MAX_CHARS:
         return False
-    if _ACTIONABLE_STRUCTURE_RE.search(stripped):
+    if "```" in stripped:
         return False
-    text = stripped.replace("\u2019", "'")
-    if re.search(r"[.!?]\s+\S|(?:\b(?:but|however|instead|try|nhưng|hãy|thử|nên)\b)\s+\S", text, re.I):
-        return False
-    return any(pattern.search(text) for pattern in _REFUSAL_PATTERNS)
+    # Filenames and command arguments can contain punctuation and action verbs.
+    normalized = re.sub(r"`[^`\n]+`", "<quoted>", stripped.replace("\u2019", "'"))
+    clauses = [part.strip() for part in _REFUSAL_CLAUSE.split(normalized)]
+    statements = [part for part in clauses if part and not _COURTESY.fullmatch(part)]
+    return bool(statements) and all(
+        not _ADVICE.search(part) and any(pattern.search(part) for pattern in _REFUSAL_PATTERNS)
+        for part in statements
+    )
 
 
 class StickyFallbackTracker:

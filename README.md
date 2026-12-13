@@ -133,7 +133,7 @@ Edit True MoA settings in **Settings → Plugins → True MoA**, with slash comm
 | **`adaptive_fanout`** | `boolean` | `false` | **Opt-in.** Refresh advisors on every new user turn, skip redundant mechanical tool-loop iterations, and trigger refreshes on tool errors, compaction, large deltas, or TTL keepalive. |
 | **`adaptive_max_interval`** | `number` | `5` | Maximum tool iterations (`2..20`) before Smart Adaptive Fan-Out forces a fresh advisor check-in. |
 | **`adaptive_cache_keepalive_s`** | `number` | `240` | Seconds (`0..3600`, `0` = off) before forcing an advisor refresh during a long tool loop to keep the provider's 5-minute prefix cache warm. |
-| **`chunked_context_trim`** | `boolean` | `true` | Trim oversized advisor histories in ~25% chunks and pin the split boundary so the prefix stays byte-stable across turns. |
+| **`chunked_context_trim`** | `boolean` | `true` | Trim older history toward 75% of the available window. Keep the current task and its tool results together. If those alone exceed the available space, the advisor request stops before sending. |
 | **`concise_advisory`** | `boolean` | `false` | **Opt-in.** Append a static 3-section formatting instruction to the reference system prompt to cut verbose output/reasoning spend without altering prefix cache. |
 | **`guard_empty_responses`** | `boolean` | `true` | Treat empty HTTP 200 answers or brief bare tool-access refusals from advisors as retryable failures. |
 | **`ladder`** | `list` | `[15, 30, 60, 60, 60]` | Manual array of sleep intervals (seconds) between retries (used when sync and custom are inactive). |
@@ -151,13 +151,15 @@ Hermes can omit the preset name from a one-shot `/moa` request. True MoA matches
 
 $$\text{custom\_retries} > 0 \;\longrightarrow\; \text{sync\_hermes\_retries: true} \;\longrightarrow\; \text{manual ladder}$$
 
+Manual schedules accept 1 to 24 non-negative waits in seconds, including zero and fractional values. An invalid schedule leaves the previous settings in place.
+
 ### Checking a turn
 
 The status chip shows readiness for the current profile. Choose a MoA preset in chat or use `/moa` to request advice. Select today, 7, 30 or 90 days to inspect profile totals and up to 12 recent runs. The history filter reads only the selected period's telemetry.
 
 Expand a run to see each call's duration, timing source, HTTP status when available and outcome. Retry waits show the planned delay and the measured duration when recorded. A positive `Retry-After` adds the provider's retry time. Use **Stop** to cancel a wait.
 
-Doctor checks for aliases pointing to the same endpoint and model, conflicting backup routes, retry delays that reach the Hermes inactivity timeout, unreachable backup thresholds and cache refresh intervals that reach the configured lifetime. It also identifies incompatible methods and missing timing hooks.
+Doctor checks for aliases pointing to the same endpoint and model, conflicting backup routes, retry delays that reach the Hermes inactivity timeout, unreachable backup thresholds and cache refresh intervals that reach the configured lifetime. It also identifies incompatible methods and missing timing hooks. When self-answer protection is off, Doctor warns if an advisor shares the aggregator's model and endpoint. Duplicate advisors and conflicting backups still fail the check.
 
 **Model routing** compares the exact model IDs for the aggregator, enabled advisors and active backups with each provider's saved catalog. A missing ID produces a warning when that catalog contains entries. Check the ID or refresh the catalog in Hermes, then run Doctor again. A dynamic provider can serve models beyond its saved list. Doctor leaves the preset usable and makes no model request for this check.
 
@@ -257,11 +259,13 @@ Run `python tests/soak.py` for 3,000 simulated turns and `python tests/desktop_a
 
 ## Telemetry & Privacy
 
-**Advisor performance** and `/true-moa cache` summarize the profile. One advisor attempt can involve multiple HTTP requests inside Hermes. Success uses attempts with classified outcomes. Recovery measures the fraction of completed runs with retries that met the advisor requirement. P50 and P95 use nearest ranks over individually timed attempts. Batch estimates and older rows without timing provenance are excluded from percentiles.
+**Advisor performance** and `/true-moa cache` summarize the profile. One advisor attempt can involve multiple HTTP requests inside Hermes. Success uses attempts with classified outcomes. Recovery counts completed runs that actually retried an advisor slot and met the required advisor count. Skipping a paused model does not count as a retry. A late response is recorded separately and cannot satisfy the requirement. P50 and P95 use nearest ranks over individually timed attempts. Batch estimates and older rows without timing provenance are excluded from percentiles.
 
 Advisor cost sums known USD amounts from Hermes. Estimates are labeled, subscription coverage is shown as included, and missing prices stay unknown. A fraction such as `1/2 priced` shows the coverage. This total covers advisors only.
 
 True MoA maintains an append-only, privacy-preserving operational log in `<HERMES_HOME>/plugin-data/true-moa/reports/gate-YYYYMMDD.jsonl` (outside the plugin code directory so Hermes PM environment stamps remain immutable).
+
+A 90-day window includes today and the preceding 89 local dates. During upgrade, True MoA verifies dated log files at their destination before removing the originals. Doctor identifies the old directory if unrelated files or links remain.
 
 - Logs include a random run identifier, timestamps, event names, slot labels, attempt numbers, outcomes, status codes, token counts and durations. Daily totals are cached in memory. Rows from earlier releases still contribute to totals.
 - **Never logs:** Prompts, user message bodies, completions, or authentication credentials.

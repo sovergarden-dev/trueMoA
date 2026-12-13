@@ -231,6 +231,25 @@ def test_generate_ladder_is_deterministic() -> None:
     assert all(isinstance(step, float) for step in ladder)
 
 
+def test_manual_ladder_rejects_invalid_input_before_saving(monkeypatch) -> None:
+    from true_moa import slash, state
+
+    saved = []
+
+    def save(patch):
+        saved.append(patch)
+        return patch
+
+    monkeypatch.setattr(state, "load", lambda: state.DEFAULTS)
+    monkeypatch.setattr(state, "save", save)
+    for value in ("", "-1", "inf", "nan", "1e308,1e308", ",".join(["1"] * 25)):
+        assert not slash.configure_ladder([value])[0]
+    assert not saved
+    for values in ([0.5], [0, 1.25], [3] * 24):
+        assert slash.configure_ladder([",".join(map(str, values))])[0]
+        assert saved[-1]["ladder"] == values
+
+
 def test_prefix_tracker_diagnoses_all_causes() -> None:
     import sys
     if str(REPO_ROOT) not in sys.path:
@@ -434,6 +453,30 @@ def test_chunked_trim_preserves_prefix_and_isolates_sessions() -> None:
     assert pin_3 is True and trimmed_3 == trimmed_2
 
 
+def test_trim_protects_current_task_before_synthetic_instruction() -> None:
+    from functools import partial
+
+    import pytest
+
+    from true_moa import optimize
+
+    tracker = optimize.ChunkedTrimTracker()
+    messages = [
+        {"role": role, "content": text}
+        for role, text in (("system", "base"), ("user", "old"), ("assistant", "old answer"),
+                           ("user", "current"), ("assistant", "[tool result: OK]"), ("user", "advise"))
+    ]
+    weights = [10, 50, 50, 50, 25, 5]
+    trim = partial(tracker.trim, slot_key=("mock", "advisor"), advisory_instruction="advise")
+    current = [messages[0], *messages[3:]]
+    assert trim(messages, weights, 100) == (current, 2, False)
+    assert trim(messages, weights, 90) == (current, 2, True)
+    with pytest.raises(optimize.AdvisoryContextTooLarge):
+        trim(messages, weights, 89)
+    next_turn = {"role": "user", "content": "next"}
+    assert trim([*messages, next_turn], [*weights, 20], 90)[0] == [messages[0], next_turn]
+
+
 def test_concise_prompt_empty_guard_and_sticky_failover() -> None:
     import sys
     if str(REPO_ROOT) not in sys.path:
@@ -455,6 +498,16 @@ def test_concise_prompt_empty_guard_and_sticky_failover() -> None:
     assert optimize.is_empty_or_refusal_response("Tôi không thể truy cập tệp này.")
     assert optimize.is_empty_or_refusal_response("I can\u2019t read the file.")
     assert not optimize.is_empty_or_refusal_response("I cannot access the file. The traceback identifies a missing import. Add import sys.")
+    assert optimize.is_empty_or_refusal_response("I cannot access the file. I cannot run commands.")
+    assert optimize.is_empty_or_refusal_response("Tôi không thể đọc tệp. Tôi không thể chạy lệnh.")
+    assert optimize.is_empty_or_refusal_response("I cannot access `file.txt`.")
+    assert optimize.is_empty_or_refusal_response("I can\u2019t read `my file.txt`. Sorry.")
+    assert optimize.is_empty_or_refusal_response("Tôi không thể mở `tên tệp.txt`.")
+    assert optimize.is_empty_or_refusal_response("I cannot run `pytest -q`.")
+    assert not optimize.is_empty_or_refusal_response("I cannot run it, use `pytest -q` locally.")
+    assert not optimize.is_empty_or_refusal_response("I can\u2019t access the file. `print(data)`")
+    assert not optimize.is_empty_or_refusal_response("Tôi không thể mở tệp. Hãy kiểm tra quyền đọc.")
+    assert not optimize.is_empty_or_refusal_response("I can't access the project, but try `pytest -q`.")
     assert not optimize.has_tool_error_signal([{"role": "tool", "content": "10 passed, 0 failed"}])
     for message in ("2 failed", "error: missing file", "HTTP 404", "Access is denied."):
         assert optimize.has_tool_error_signal([{"role": "assistant", "content": f"[tool result: {message}]"}])
@@ -539,6 +592,71 @@ def test_report_windows_incremental_reads_and_rotation(tmp_path: Path, monkeypat
     assert finished["outcome"] == "accepted" and len(finished["waits"]) == 1
     wait = finished["waits"][0]
     assert wait["delay_s"] == wait["retry_after_s"] == 86400 and wait["actual_ms"] == 86401250
+
+
+def test_report_tail_skips_corruption_across_blocks_and_days(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    import json
+
+    from true_moa import report
+
+    monkeypatch.setattr(report, "REPORT_DIR", tmp_path)
+    today = datetime.date.today()
+
+    def path(age):
+        return tmp_path / f"gate-{today - datetime.timedelta(days=age):%Y%m%d}.jsonl"
+
+    text = "Tiếng Việt " * 16000
+    path(0).write_bytes(b'null\r\n123\r\n[]\r\n' + json.dumps({"event": "long", "text": text}, ensure_ascii=False).encode() + b'\r\n{"event":')
+    for age in (1, 89, 90, 91):
+        path(age).write_bytes(b'{"event":"reference_retry"}\r\n')
+    assert report.tail(2) == [{"event": "reference_retry"}, {"event": "long", "text": text}]
+    assert report.tail(0) == []
+    assert len(report.tail(10)) == 3
+    assert report.summary(90)["counters"]["reference_retry"] == 2
+    report.event("rotation")
+    assert path(89).exists() and not path(90).exists() and not path(91).exists()
+
+
+def test_legacy_reports_retry_without_removing_other_files(tmp_path: Path, monkeypatch) -> None:
+    from true_moa import report
+
+    source, target = tmp_path / "legacy", tmp_path / "data"
+    (source / "archive").mkdir(parents=True)
+    target.mkdir()
+    extras = [source / "archive" / "note", source / "notes.txt", source / "gate-20260230.jsonl"]
+    for path in extras:
+        path.write_bytes(b"retain")
+    log = source / "gate-20260131.jsonl"
+    dest = target / log.name
+    old, recent = b'{"event":"old"}\n', b'{"event":"recent"}\n'
+    log.write_bytes(old)
+    dest.write_bytes(recent)
+    unlink = Path.unlink
+
+    def interrupt_commit(*args):
+        raise OSError("simulated interruption")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(report.os, "replace", interrupt_commit)
+        assert report.migrate_legacy_reports(source, target) == 0
+    assert log.read_bytes() == old and dest.read_bytes() == recent
+
+    def fail_source(path, **kwargs):
+        if path == log:
+            raise OSError("cleanup interrupted")
+        unlink(path, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "unlink", fail_source)
+        report.migrate_legacy_reports(source, target)
+    assert log.read_bytes() == old and dest.read_bytes() == old + recent
+    with dest.open("ab") as stream:
+        stream.write(b'{"event":"next"}\n')
+    assert report.migrate_legacy_reports(source, target) == 1
+    assert report.migrate_legacy_reports(source, target) == 0
+    assert not log.exists() and dest.read_bytes() == old + recent + b'{"event":"next"}\n'
+    assert all(path.read_bytes() == b"retain" for path in extras)
 
 
 def test_retry_after_and_per_slot_failover(monkeypatch) -> None:

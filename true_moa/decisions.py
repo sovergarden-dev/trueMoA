@@ -57,11 +57,12 @@ class MoaReferenceOutage(RuntimeError):
         lang = i18n.active_language()
         names = ", ".join(i18n.msg(label, lang=lang) if label in {
             "insufficient_advisors", "duplicate_advisors", "aggregator_collision", "invalid_route", "policy_changed",
-            "missing_guidance", "inactive_gate", "advisor_batch", "elapsed_budget",
+            "missing_guidance", "inactive_gate", "advisor_batch", "elapsed_budget", "context_limit", "cooldown",
         } else label for label in labels) or "unknown"
         ladder_desc = ""
         if budget_capped:
-            ladder_desc = i18n.msg("outage_budget_reached", lang=lang)
+            if "elapsed_budget" not in labels:
+                ladder_desc = i18n.msg("outage_budget_reached", lang=lang)
         elif forbidden:
             ladder_desc = i18n.msg("outage_forbidden", lang=lang)
         elif ladder and attempts > len(ladder):
@@ -171,6 +172,10 @@ def _required_healthy_count(config: dict[str, Any], total_slots: int) -> int:
     return int(config.get("min_healthy_references") or 0) or max(1, total_slots)
 
 
+def blocks_collision(config: dict[str, Any], first: str, second: str) -> bool:
+    return (first, second) != ("aggregator", "advisor") or bool(config["block_aggregator_fallback"])
+
+
 def invalid_preset(
     config: dict[str, Any], slots: list[dict[str, Any]], aggregator: dict[str, Any] | None,
 ) -> str:
@@ -180,7 +185,7 @@ def invalid_preset(
     identities = {_slot_identity(s) for s in slots}
     if len(identities) != len(slots):
         return "duplicate_advisors"
-    if config["block_aggregator_fallback"] and aggregator and _slot_identity(aggregator) in identities:
+    if blocks_collision(config, "aggregator", "advisor") and aggregator and _slot_identity(aggregator) in identities:
         return "aggregator_collision"
     return ""
 
@@ -331,13 +336,19 @@ class _FanoutDecisionState:
             lbl, txt, payload, is_fail = batch_items[pos]
             if is_fail:
                 still_pending.append(slot_idx)
+                if txt == "[failed: true_moa_context_limit]":
+                    lbl = "context_limit"
+                    non_retryable_slots.add(slot_idx)
+                elif txt == "[failed: advisor cooling down]":
+                    lbl = "cooldown"
+                    non_retryable_slots.add(slot_idx)
                 failed_labels.append(lbl)
                 self.last_failed_by_slot[slot_idx] = payload
                 self.failed_identities.add(_slot_identity(self.slots[slot_idx]))
                 kind = _failure_kind(txt)
                 if kind == "forbidden" and retry_delays.get(slot_idx, 0) <= 0:
                     forbidden.add(slot_idx)
-                if kind == "permanent" or txt == "[failed: advisor cooling down]":
+                if kind == "permanent":
                     non_retryable_slots.add(slot_idx)
             else:
                 self.resolved[slot_idx] = payload
@@ -481,9 +492,9 @@ class _FanoutDecisionState:
         attempt_num: int,
         retry_delays: dict[int, float] | None = None,
     ) -> dict[str, Any]:
-        still_pending, failed_labels, non_retryable_slots = self._score_batch(batch_items, retry_delays or {})
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            return {"action": "abort", "failed": failed_labels or ["elapsed_budget"], "budget_capped": True}
+            return {"action": "abort", "failed": ["elapsed_budget"], "budget_capped": True}
+        still_pending, failed_labels, non_retryable_slots = self._score_batch(batch_items, retry_delays or {})
         for index in still_pending:
             self.failures[index] += 1
         healthy_count = sum(1 for r in self.resolved if r is not None)
@@ -534,6 +545,20 @@ class _FanoutDecisionState:
             self.failures[index] = 0
         self.pending_forbidden.difference_update(switched_now)
 
+        candidates = set(still_pending) - non_retryable_slots
+        only_fast_switched = bool(switched_now) and candidates <= switched_now and (not due or candidates <= deferred_switched_now)
+        delay = self.ladder[attempt_idx] if has_next and not only_fast_switched else 0.0
+        if self.max_wait_budget > 0:
+            delay = min(delay, max(0.0, self.max_wait_budget - self.waited_s))
+        retry_after = max(((retry_delays or {}).get(i, 0) for i in candidates - switched_now), default=0)
+        delay = max(delay, retry_after)
+        if has_next and self.cooldown_s:
+            for index in candidates:
+                if attempts.cooldowns.remaining(_slot_identity(self.slots[index])) > delay:
+                    non_retryable_slots.add(index)
+                    if "cooldown" not in failed_labels:
+                        failed_labels.append("cooldown")
+
         if non_retryable_slots:
             for dead_idx in sorted(non_retryable_slots):
                 self.permanently_failed_indices.add(dead_idx)
@@ -570,23 +595,13 @@ class _FanoutDecisionState:
                 ),
             }
 
-        only_fast_switched = (
-            bool(switched_now)
-            and set(self.pending_indices).issubset(switched_now)
-            and (not due or set(self.pending_indices).issubset(deferred_switched_now))
-        )
-        delay = 0.0 if only_fast_switched else self.ladder[attempt_idx]
-        if self.max_wait_budget > 0.0 and delay > 0.0:
-            delay = min(delay, max(0.0, self.max_wait_budget - self.waited_s))
-        retry_after = max(((retry_delays or {}).get(i, 0) for i in self.pending_indices if i not in switched_now), default=0)
-        delay = max(delay, retry_after)
         exceeds_wait = self.max_wait_budget > 0 and delay > self.max_wait_budget - self.waited_s
         exceeds_elapsed = self.deadline is not None and time.monotonic() + delay >= self.deadline
         if exceeds_wait or exceeds_elapsed:
             if healthy_count >= self.required_healthy:
                 return {"action": "accept", "outputs": self.assemble_outputs(), "allow_cache": False,
                         "quorum": True, "healthy": healthy_count, "failed": failed_labels}
-            return {"action": "abort", "failed": failed_labels, "budget_capped": True}
+            return {"action": "abort", "failed": ["elapsed_budget"] if exceeds_elapsed else failed_labels, "budget_capped": True}
         return {
             "action": "retry",
             "slots": [dict(self.slots[i]) for i in self.pending_indices],

@@ -111,7 +111,7 @@ def _routing_conflicts(
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
-    occupied: dict[tuple[str, str], str] = {}
+    occupied: dict[tuple[str, str], tuple[str, str]] = {}
     backups = state.parse_reference_model_chain(cfg.get("secondary_reference_model")) if cfg["enable_secondary_fallback"] else []
     catalogs = _saved_catalogs(host)
     for role, slots in (("aggregator", [aggregator]), ("advisor", refs), ("backup", backups)):
@@ -124,8 +124,13 @@ def _routing_conflicts(
             label = f"{provider}:{model}"
             key = decisions._slot_identity(slot)
             if key in occupied:
-                errors.append(i18n.msg("doctor_alias", lang=lang, models=f"{occupied[key]}, {label}"))
-            occupied[key] = label
+                previous_role, previous_label = occupied[key]
+                models = f"{previous_label}, {label}"
+                if decisions.blocks_collision(cfg, previous_role, role):
+                    errors.append(i18n.msg("doctor_alias", lang=lang, models=models))
+                else:
+                    warnings.append(i18n.msg("doctor_shared_role", lang=lang, models=models))
+            occupied[key] = role, label
             catalog = catalogs.get(provider.casefold())
             if catalog and model not in catalog:
                 missing.append(label)
@@ -200,8 +205,13 @@ def run_structured(
             pm_problems.append("PM read_python_declaration reports installs_packages=True")
     except Exception:
         pass
-    if (state.PLUGIN_DIR / "state.json").exists() or (state.PLUGIN_DIR / "reports").exists():
-        pm_problems.append("legacy state.json or reports/ still inside plugin source directory")
+    if (state.PLUGIN_DIR / "state.json").exists():
+        pm_problems.append("legacy state.json still inside plugin source directory")
+    legacy_dir = state.PLUGIN_DIR / "reports"
+    if legacy_dir.exists() or legacy_dir.is_symlink():
+        detail = i18n.msg("legacy_files", lang=target_lang, path=str(legacy_dir))
+        warnings.append(detail)
+        add_check("legacy_reports", "warn", "reports", detail)
     if not pm_problems:
         add_check("pyproject_pm", "ok", "pyproject/pm", i18n.msg("doctor_pm_ok", lang=target_lang))
     else:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 
 from . import doctor, gate, i18n, report, state
 
@@ -51,20 +50,11 @@ def configure_ladder(tokens: list[str]) -> tuple[bool, str]:
         src, attempts = state.ladder_source(cfg)
         return True, i18n.msg("ladder_custom_set", lang=lang, source=src, attempts=attempts, ladder=" → ".join(f"{x:g}s" for x in current))
 
-    raw_parts = [part.strip() for tok in tokens for part in tok.split(",") if part.strip()]
-    parsed: list[float] = []
-    for item in raw_parts:
-        try:
-            val = float(item)
-        except ValueError:
-            return False, i18n.msg("ladder_step_invalid", lang=lang, raw=item)
-        if not math.isfinite(val) or val < 0:
-            return False, i18n.msg("ladder_step_finite", lang=lang, raw=item)
-        parsed.append(val)
+    raw = ",".join(tokens)
+    parsed = state.parse_ladder(raw, strict=True)
     if not parsed:
-        return False, i18n.msg("ladder_usage", lang=lang)
-
-    cfg = state.save({"ladder": parsed[:24], "sync_hermes_retries": False, "custom_retries": 0})
+        return False, i18n.msg("ladder_step_invalid", lang=lang)
+    cfg = state.save({"ladder": parsed, "sync_hermes_retries": False, "custom_retries": 0})
     current = state.effective_ladder(cfg)
     return True, i18n.msg("ladder_manual_set", lang=lang, attempts=len(current) + 1, ladder=" → ".join(f"{x:g}s" for x in current))
 

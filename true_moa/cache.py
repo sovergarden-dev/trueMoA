@@ -130,7 +130,7 @@ def _wrap_trim_messages_for_reference(original: Callable[..., Any]) -> Callable[
                 else default_reserve
             )
             budget = int(context_length * (1.0 - safety_fraction)) - reserve
-            if budget <= 0 or int(model_meta.estimate_messages_tokens_rough(messages)) <= budget:
+            if int(model_meta.estimate_messages_tokens_rough(messages)) <= budget:
                 return messages
             weights = [int(model_meta.estimate_messages_tokens_rough([m])) for m in messages]
         except Exception:
@@ -149,6 +149,7 @@ def _wrap_trim_messages_for_reference(original: Callable[..., Any]) -> Callable[
             weights,
             budget,
             slot_key=(route, model_id),
+            advisory_instruction=getattr(moa_loop, "_ADVISORY_INSTRUCTION", ""),
         )
         if dropped > 0:
             report.event(

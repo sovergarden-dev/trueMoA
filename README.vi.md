@@ -133,7 +133,7 @@ Bạn có thể chỉnh True MoA trong **Settings → Plugins → True MoA**, b�
 | **`adaptive_fanout`** | `boolean` | `false` | **Tùy chọn (mặc định TẮT).** Luôn gọi cố vấn ở câu chat mới của bạn, bỏ qua bước tool cơ học lặp lại, và gọi lại ngay khi gặp lỗi tool, nén ngữ cảnh, delta lớn hoặc giữ ấm TTL. |
 | **`adaptive_max_interval`** | `number` | `5` | Số bước tool liên tiếp tối đa (`2..20`) trước khi Điều phối thông minh bắt buộc gọi lại cố vấn. |
 | **`adaptive_cache_keepalive_s`** | `number` | `240` | Số giây nghỉ tối đa (`0..3600`, `0` = tắt) trước khi tự động làm mới cố vấn trong vòng lặp dài để giữ ấm TTL 5 phút. |
-| **`chunked_context_trim`** | `boolean` | `true` | Cắt bớt lịch sử vượt cửa sổ theo lô ~25% và ghim điểm cắt đầu để giữ byte-exact prefix cache qua nhiều lượt. |
+| **`chunked_context_trim`** | `boolean` | `true` | Cắt lịch sử cũ với mục tiêu dùng 75% dung lượng ngữ cảnh. Giữ câu hỏi hiện tại và kết quả công cụ đi kèm. Nếu riêng phần này vượt giới hạn, plugin dừng trước khi gửi cho cố vấn đó. |
 | **`concise_advisory`** | `boolean` | `false` | **Tùy chọn (mặc định TẮT).** Nối chỉ dẫn tĩnh 3 mục vào system prompt của Reference để giảm mạnh token output/reasoning mà không phá prefix cache. |
 | **`guard_empty_responses`** | `boolean` | `true` | Chặn câu trả lời rỗng hoặc câu từ chối thiếu dữ liệu trên HTTP 200 như một lỗi có thể thử lại. |
 | **`ladder`** | `list` | `[15, 30, 60, 60, 60]` | Mảng số giây nghỉ thủ công giữa các lần thử lại Reference (dùng khi Sync và Custom đều tắt). |
@@ -151,13 +151,15 @@ Khi Hermes gửi lệnh `/moa` một lượt mà thiếu tên preset, True MoA �
 
 $$\text{custom\_retries} > 0 \;\longrightarrow\; \text{sync\_hermes\_retries: true} \;\longrightarrow\; \text{mảng ladder thủ công}$$
 
+Lịch thủ công nhận từ 1 đến 24 khoảng chờ không âm, tính bằng giây, kể cả số 0 và số thập phân. Khi lịch mới không hợp lệ, plugin giữ lịch đang dùng.
+
 ### Theo dõi một lượt tham vấn
 
 Nhãn trên thanh trạng thái cho biết hồ sơ đang chọn đã sẵn sàng hay chưa. Để gọi cố vấn, chọn preset MoA trong chat hoặc dùng lệnh `/moa`. Chọn hôm nay, 7, 30 hoặc 90 ngày để xem thống kê toàn hồ sơ và tối đa 12 lượt gần nhất. Khi đổi khoảng thời gian, trang chỉ tải dữ liệu lịch sử.
 
 Mở một lượt để xem kết quả, thời lượng từng lần gọi, nguồn đo và mã HTTP nếu có. Mỗi lần thử lại hiển thị khoảng chờ dự kiến và thời gian chờ thực tế nếu đã ghi nhận. Khi `Retry-After` có giá trị dương, lịch sử hiển thị mốc thử lại do nhà cung cấp yêu cầu. Chọn **Dừng** để hủy lúc đang chờ.
 
-Mục **Kiểm tra sức khỏe** phát hiện các tên khác nhau cùng trỏ đến một mô hình trên cùng máy chủ, tuyến dự phòng trùng lặp, lịch chờ chạm ngưỡng hết hạn của Hermes, ngưỡng chuyển dự phòng vượt số lần thử và nhịp làm mới quá chậm so với thời hạn cache. Mục này cũng chỉ ra hàm Hermes đã đổi hoặc điểm đo thời gian bị mất.
+Mục **Kiểm tra sức khỏe** phát hiện các tên khác nhau cùng trỏ đến một mô hình trên cùng máy chủ, tuyến dự phòng trùng lặp, lịch chờ chạm ngưỡng hết hạn của Hermes, ngưỡng chuyển dự phòng vượt số lần thử và nhịp làm mới quá chậm so với thời hạn cache. Mục này cũng chỉ ra hàm Hermes đã đổi hoặc điểm đo thời gian bị mất. Khi tắt chặn mô hình chính đóng vai cố vấn, Doctor cảnh báo nếu hai vai trò dùng cùng mô hình và địa chỉ. Cố vấn trùng nhau và tuyến dự phòng xung đột vẫn bị báo lỗi.
 
 Mục **Đường gọi mô hình** đối chiếu chính xác mã mô hình tổng hợp, các cố vấn đang bật và các mô hình dự phòng đang dùng với danh mục đã lưu của từng nhà cung cấp. Nếu danh mục có dữ liệu nhưng thiếu một mã, Doctor sẽ cảnh báo. Hãy kiểm tra mã hoặc làm mới danh mục trong Hermes rồi chạy lại Doctor. Nhà cung cấp có thể hỗ trợ thêm mô hình ngoài danh sách. Phép kiểm tra này chạy cục bộ và bạn vẫn dùng được preset đã chọn.
 
@@ -259,11 +261,13 @@ Lệnh `python tests/preset_benchmark.py --questions` xuất 16 câu hỏi Việ
 
 ## Bảo mật & Quyền riêng tư
 
-Mục **Hiệu quả cố vấn** và lệnh `/true-moa cache` hiển thị số liệu của cả hồ sơ. Mỗi lần plugin gọi một cố vấn được tính là một lần thử. Hermes có thể gửi nhiều yêu cầu HTTP trong lần đó. Tỷ lệ thành công chỉ tính các lần có kết quả đã phân loại. Tỷ lệ phục hồi cho biết bao nhiêu đợt đã thử lại và kết thúc với đủ số cố vấn yêu cầu. P50 và P95 lấy theo thứ hạng ở mốc 50% và 95% của các lần đo riêng từng cố vấn. Các bản ghi ước lượng theo nhóm hoặc thiếu nguồn đo được loại khỏi hai chỉ số này.
+Mục **Hiệu quả cố vấn** và lệnh `/true-moa cache` hiển thị số liệu của cả hồ sơ. Mỗi lần plugin gọi một cố vấn được tính là một lần thử. Hermes có thể gửi nhiều yêu cầu HTTP trong lần đó. Tỷ lệ thành công chỉ tính các lần có kết quả đã phân loại. Tỷ lệ phục hồi chỉ xét các đợt thực sự gọi lại cố vấn. Bỏ qua mô hình đang nghỉ không được tính là gọi lại. Phản hồi đến muộn được ghi riêng và không được tính vào số cố vấn đạt yêu cầu. P50 và P95 lấy theo thứ hạng ở mốc 50% và 95% của các lần đo riêng từng cố vấn. Các bản ghi ước lượng theo nhóm hoặc thiếu nguồn đo được loại khỏi hai chỉ số này.
 
 Chi phí cố vấn cộng các khoản USD có giá từ Hermes. Giao diện đánh dấu giá ước tính và lượt đã bao gồm trong gói. Ví dụ, `1/2 có giá` nghĩa là chỉ một trong hai lần gọi có dữ liệu giá. Tổng này chỉ tính các cố vấn.
 
 True MoA duy trì tệp nhật ký viễn trắc chỉ thêm (append-only) tại `<HERMES_HOME>/plugin-data/true-moa/reports/gate-YYYYMMDD.jsonl` (tách biệt khỏi thư mục mã nguồn plugin để không làm biến động dấu vân tay môi trường PM của Hermes).
+
+Khoảng 90 ngày gồm hôm nay và 89 ngày trước theo giờ địa phương. Khi nâng cấp, plugin xác minh nhật ký theo ngày ở đích trước khi dọn tệp gốc. Doctor chỉ ra thư mục cũ nếu còn tệp riêng hoặc liên kết.
 
 - Mỗi bản ghi gồm các thông tin kỹ thuật như mã tham vấn ngẫu nhiên, thời điểm, tên sự kiện, mô hình, lần thử, kết quả, mã HTTP, số token và thời lượng. Hệ thống cộng dồn theo ngày trong bộ nhớ và tiếp tục đọc được nhật ký cũ.
 - **Tuyệt đối KHÔNG BAO GIỜ ghi nhận:** Nội dung prompt của người dùng, văn bản phản hồi, hay khóa API/token xác thực.

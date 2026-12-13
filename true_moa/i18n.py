@@ -14,6 +14,10 @@ normalize_language = state.normalize_language
 MESSAGES: dict[str, dict[str, str]] = {
     "en": {
         "doctor_alias": "{models} resolve to the same endpoint and model. Choose independent advisors.",
+        "doctor_shared_role": "{models} share a model. Self-answer protection is off, so this advisor is not independent.",
+        "legacy_files": "Extra files remain in {path}. Review them before moving them out of the plugin.",
+        "context_limit": "The current task exceeds the advisor context window. Shorten it or choose a larger model window.",
+        "cooldown": "The advisor is temporarily paused. Try again after the cooldown.",
         "doctor_aux_conflict": "Hermes fallback {models} overlaps the acting model or an advisor. Edit auxiliary.moa_reference.fallback_chain.",
         "doctor_budget": "Scheduled waits of {wait:g}s meet or exceed the Hermes inactivity timeout of {timeout:g}s. Reduce the schedule or set a shorter advisor budget. The plugin sends heartbeats while waiting.",
         "doctor_cache_disabled": "Hermes prompt caching is off. Disable advisor keepalive or enable caching in Hermes.",
@@ -96,8 +100,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ladder_custom_invalid": "invalid attempt count {raw!r} (enter a whole number from 0 to 25)",
         "ladder_custom_range": "attempt count must be between 0 and 25",
         "ladder_custom_set": "true-moa retry schedule updated [{source}: {attempts} attempts]: {ladder} → halt",
-        "ladder_step_invalid": "invalid wait step {raw!r} (enter seconds like `15,30,60`, `sync`, or `custom <N>`)",
-        "ladder_step_finite": "wait step {raw!r} must be a non-negative number of seconds",
+        "ladder_step_invalid": "Enter 1 to 24 non-negative waits in seconds with a finite total, for example 15,30,60.",
         "ladder_usage": "usage: /true-moa ladder [sync | custom <N> | <s1,s2,...>]",
         "ladder_manual_set": "true-moa custom retry schedule set ({attempts} attempts): {ladder} → halt",
         "fb_show_enabled": "true-moa backup advisor fallback: enabled → {models} after {attempts} failure(s)",
@@ -120,8 +123,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "outage_forbidden": " (repeated HTTP 403 from an advisor. Check model access and provider settings)",
         "outage_budget_reached": " (True MoA sleep budget reached)",
         "outage_message": (
-            "MoA reference outage: {names} failed {attempts} attempt(s) over {waited:.0f}s{ladder_desc}. "
-            "Turn halted before the aggregator acted; no reference result was cached."
+            "MoA reference outage: {names} · Attempts {attempts} · Elapsed {waited:.2f}s{ladder_desc}. Stopped before synthesis."
         ),
         "doctor_title": "True MoA Doctor — Offline Health Check",
         "doctor_verdict_healthy": "Verdict: HEALTHY",
@@ -207,6 +209,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     },
     "vi": {
         "doctor_alias": "{models} cùng trỏ tới một máy chủ và mô hình. Hãy chọn các cố vấn độc lập.",
+        "doctor_shared_role": "{models} dùng chung một mô hình. Tùy chọn chặn mô hình chính đóng vai cố vấn đang tắt nên cố vấn này không độc lập.",
+        "legacy_files": "Còn tệp riêng tại {path}. Hãy kiểm tra trước khi chuyển chúng ra ngoài thư mục plugin.",
+        "context_limit": "Yêu cầu hiện tại vượt giới hạn ngữ cảnh của cố vấn. Hãy rút ngắn yêu cầu hoặc chọn mô hình có cửa sổ lớn hơn.",
+        "cooldown": "Cố vấn đang tạm nghỉ. Hãy thử lại sau khi hết thời gian nghỉ.",
         "doctor_aux_conflict": "Dự phòng {models} của Hermes trùng mô hình chính hoặc cố vấn. Kiểm tra auxiliary.moa_reference.fallback_chain.",
         "doctor_budget": "Lịch nghỉ {wait:g} giây bằng hoặc vượt ngưỡng chờ {timeout:g} giây của Hermes. Hãy rút ngắn lịch hoặc giới hạn thời gian tham vấn. Plugin gửi tín hiệu duy trì trong lúc chờ.",
         "doctor_cache_disabled": "Hermes đang tắt bộ nhớ đệm prompt. Hãy tắt nhịp giữ ấm cố vấn hoặc bật bộ nhớ đệm trong Hermes.",
@@ -289,8 +295,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ladder_custom_invalid": "số lần thử không hợp lệ {raw!r} (nhập số nguyên từ 0 đến 25)",
         "ladder_custom_range": "số lần thử phải nằm trong khoảng từ 0 đến 25",
         "ladder_custom_set": "đã cập nhật lịch thử lại [{source}: {attempts} lần gọi]: {ladder} → dừng",
-        "ladder_step_invalid": "quãng nghỉ không hợp lệ {raw!r} (nhập số giây như `15,30,60`, `sync`, hoặc `custom <N>`)",
-        "ladder_step_finite": "quãng nghỉ {raw!r} phải là số giây không âm",
+        "ladder_step_invalid": "Nhập từ 1 đến 24 khoảng chờ không âm, tính bằng giây, với tổng hữu hạn. Ví dụ 15,30,60.",
         "ladder_usage": "cú pháp: /true-moa ladder [sync | custom <N> | <s1,s2,...>]",
         "ladder_manual_set": "đã đặt lịch thử lại thủ công ({attempts} lần gọi): {ladder} → dừng",
         "fb_show_enabled": "cố vấn dự phòng true-moa: đang bật → {models} sau {attempts} lần lỗi",
@@ -313,8 +318,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "outage_forbidden": " (cố vấn trả HTTP 403 liên tiếp. Hãy kiểm tra quyền dùng mô hình và cấu hình nhà cung cấp)",
         "outage_budget_reached": " (đã chạm trần thời gian chờ True MoA)",
         "outage_message": (
-            "Gián đoạn cố vấn MoA: {names} thất bại sau {attempts} lần thử trong {waited:.0f}s{ladder_desc}. "
-            "Đã dừng lượt an toàn trước khi mô hình chính tự trả lời một mình; không lưu kết quả lỗi vào bộ nhớ đệm."
+            "Gián đoạn cố vấn MoA: {names} · Số lần thử {attempts} · Thời gian {waited:.2f} giây{ladder_desc}. Đã dừng trước khi tổng hợp."
         ),
         "doctor_title": "True MoA Doctor — Chẩn đoán sức khỏe cấu hình (Offline)",
         "doctor_verdict_healthy": "Kết luận: KHỎE MẠNH (HEALTHY)",

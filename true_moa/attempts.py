@@ -20,6 +20,7 @@ from . import report, state
 class Sample:
     slot: dict[str, Any] | None = None
     elapsed_ms: int | None = None
+    late: bool = False
     retry_after: float = 0.0
     status_code: int | None = None
     error_detail: str = ""
@@ -85,7 +86,9 @@ def wrap_reference(original: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return original(slot, *args, **kwargs)
         finally:
-            sample.elapsed_ms = round((time.monotonic() - start) * 1000)
+            finished = time.monotonic()
+            sample.elapsed_ms = round((finished - start) * 1000)
+            sample.late = batch.deadline is not None and finished >= batch.deadline
             _sample.reset(token)
     return timed
 

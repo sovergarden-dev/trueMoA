@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Reuse each message signature across adaptive turn and full-context comparisons.
+- Read recent events backwards in blocks, skip malformed records and apply the same 90 local calendar days to retention and reporting.
+
+### Fixed
+
+- Keep the current question, tool results and trailing advisory instruction together during chunked trimming. Stop an oversized advisor request before dispatch when the current task cannot fit.
+- Verify migrated daily reports before removing their sources. Preserve unrelated files, directories and links in the legacy location and surface leftovers in Doctor.
+- Reject brief English and Vietnamese refusals that repeat limitations or quote a filename while retaining actionable advice.
+- Skip waits for unavailable advisors, count dispatched retries separately from scheduling rounds and identify late results and elapsed limits.
+- Align Doctor with runtime behavior when a preset explicitly allows the acting model to serve as an advisor. Duplicate advisors and conflicting backups still fail validation.
+- Reject invalid and oversized manual retry schedules in chat and CLI before saving.
+
 ## [1.8.0] - 2026-12-13
 
 ### Added
