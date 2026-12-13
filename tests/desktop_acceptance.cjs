@@ -116,19 +116,28 @@ async function run() {
     '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1']
   if (process.platform === 'linux') args.push('--no-sandbox')
   const app = await _electron.launch({ executablePath: fromDesktop('electron'), cwd: desktop, args, env })
+  const errors = []
   try {
     const page = await app.firstWindow()
-    await app.evaluate(({ BrowserWindow }) => {
-      for (const window of BrowserWindow.getAllWindows()) window.hide()
-    })
-    const errors = []
+    if (process.platform !== 'linux') {
+      await app.evaluate(({ BrowserWindow }) => {
+        for (const window of BrowserWindow.getAllWindows()) window.hide()
+      })
+    }
     page.on('pageerror', error => errors.push(error.message))
     page.setDefaultTimeout(15000)
-    await page.waitForFunction(() => /v\d+\.\d+\.\d+/.test(document.body.innerText), null, { timeout: 75000 })
+    const composer = page.locator('[data-slot="composer-root"] [contenteditable="true"]').first()
+    await composer.waitFor({ state: 'visible', timeout: 75000 })
     await page.evaluate(() => localStorage.setItem('hermes.desktop.pluginDecisions.v2', JSON.stringify({ 'true-moa': true })))
     await page.reload({ waitUntil: 'domcontentloaded' })
     await checkSettings(page, expect.configure({ timeout: 15000 }))
     assert.deepEqual(errors, [])
+  } catch (error) {
+    for (const page of app.windows()) {
+      const body = await page.locator('body').innerText({ timeout: 2000 }).catch(() => '')
+      console.error('Desktop fixture', body.slice(0, 650), errors.slice(-3))
+    }
+    throw error
   } finally {
     await app.close()
   }
