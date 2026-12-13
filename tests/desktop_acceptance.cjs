@@ -14,7 +14,9 @@ async function checkSettings(page, expect) {
     await expect(selector).toHaveText(option)
   }
 
-  await expect(text('MoA ready')).toBeVisible({ timeout: 75000 })
+  const failedBoot = page.getByText("Hermes couldn't start", { exact: true }).first()
+  await expect(text('MoA ready').or(failedBoot).first()).toBeVisible({ timeout: 75000 })
+  await expect(failedBoot).toHaveCount(0)
   await text('MoA ready').click()
   await expect(scope).toHaveText('Profile defaults')
   await expect(text('125 / 950 ms')).toBeVisible()

@@ -95,7 +95,7 @@ def main() -> None:
         home = profile / ".hermes"
         data = profile.parent / "user-data"
         for path in (home, data, Path(env["APPDATA"]), Path(env["LOCALAPPDATA"])):
-            path.mkdir()
+            path.mkdir(mode=0o700)
         stage(home, endpoint.getsockname()[1])
         window = {"x": 0, "y": 0, "width": 1050, "height": 880, "isMaximized": False}
         (data / "window-state.json").write_text(json.dumps(window), encoding="utf-8")
@@ -104,9 +104,13 @@ def main() -> None:
         desktop = core / "apps" / "desktop"
         if not (desktop / "dist" / "electron-main.mjs").is_file():
             raise RuntimeError("Set PYTHONPATH to a Hermes checkout with a built apps/desktop")
-        for name in ("DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "SYSTEMDRIVE", "PROCESSOR_ARCHITECTURE"):
+        for name in ("DISPLAY", "XAUTHORITY", "SYSTEMDRIVE", "PROCESSOR_ARCHITECTURE"):
             if name in os.environ:
                 env[name] = os.environ[name]
+        if sys.platform == "linux":
+            runtime = profile.parent / "run"
+            runtime.mkdir(mode=0o700)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
         executable = Path(sys.executable)
         system_paths = [str(Path(env["WINDIR"]) / "System32"), env["WINDIR"]] if os.name == "nt" else ["/usr/bin", "/bin"]
         env.update(
@@ -122,6 +126,16 @@ def main() -> None:
         started = time.time()
         try:
             subprocess.run([node, str(Path(__file__).with_suffix(".cjs"))], env=env, cwd=desktop, check=True, timeout=240)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            from agent.redact import redact_sensitive_text
+
+            for log_name in ("gateway-stdio.log", "gateway.log"):
+                log_file = home / "logs" / log_name
+                if log_file.is_file():
+                    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+                    detail = redact_sensitive_text("\n".join(lines), force=True, redact_url_credentials=True)
+                    print(log_name, detail[-2500:], file=sys.stderr)
+            raise
         finally:
             stop_backend(home, started)
         config = safe_load((home / "config.yaml").read_text(encoding="utf-8"))
