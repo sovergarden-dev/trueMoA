@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 
 - Keep the current question, tool results and trailing advisory instruction together during chunked trimming. Stop an oversized advisor request before dispatch when the current task cannot fit.
-- Verify migrated daily reports before removing their sources. Preserve unrelated files, directories and links in the legacy location and surface leftovers in Doctor.
+- Verify migrated daily reports before removing their sources. Preserve unrelated files, directories and links in the legacy location, check reparse points only on Windows and surface leftovers in Doctor.
 - Reject brief English and Vietnamese refusals that repeat limitations or quote a filename while retaining actionable advice.
 - Skip waits for unavailable advisors, count dispatched retries separately from scheduling rounds and identify late results and elapsed limits.
 - Align Doctor with runtime behavior when a preset explicitly allows the acting model to serve as an advisor. Duplicate advisors and conflicting backups still fail validation.

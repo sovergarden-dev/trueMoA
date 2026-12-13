@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -62,7 +63,7 @@ def _regular(path: Path, *, directory: bool = False) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    if sys.platform == "win32" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return False
     return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
 
