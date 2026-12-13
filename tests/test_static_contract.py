@@ -197,6 +197,7 @@ def test_bilingual_catalog_and_unified_desktop_surface() -> None:
     assert dash_api.is_file()
     dm = json.loads(dash_manifest.read_text(encoding="utf-8"))
     assert dm["name"] == "true-moa" and dm["api"] == "plugin_api.py"
+    assert dm["version"] == _manifest()["version"]
 
 
 def test_non_retryable_classifier_distinguishes_config_errors_from_transient() -> None:
@@ -216,6 +217,8 @@ def test_non_retryable_classifier_distinguishes_config_errors_from_transient() -
     assert classify("[failed: Error code: 429 - Rate limit reached]") is False
     assert classify("[failed: Connection timed out after 60s]") is False
     assert classify("[failed: HTTP 503 Service Unavailable]") is False
+    assert classify("[failed: HTTP 401 Unauthorized request_id=x504y]") is True
+    assert classify("[failed: HTTP 403 permission_denied request_id=abc429def]") is True
 
 
 def test_generate_ladder_is_deterministic() -> None:
@@ -449,6 +452,12 @@ def test_concise_prompt_empty_guard_and_sticky_failover() -> None:
     assert optimize.is_empty_or_refusal_response("(empty response)") is True
     assert optimize.is_empty_or_refusal_response("I cannot access the repository or run commands.") is True
     assert optimize.is_empty_or_refusal_response("ok") is False
+    assert optimize.is_empty_or_refusal_response("Tôi không thể truy cập tệp này.")
+    assert optimize.is_empty_or_refusal_response("I can\u2019t read the file.")
+    assert not optimize.is_empty_or_refusal_response("I cannot access the file. The traceback identifies a missing import. Add import sys.")
+    assert not optimize.has_tool_error_signal([{"role": "tool", "content": "10 passed, 0 failed"}])
+    for message in ("2 failed", "error: missing file", "HTTP 404", "Access is denied."):
+        assert optimize.has_tool_error_signal([{"role": "assistant", "content": f"[tool result: {message}]"}])
     assert optimize.is_empty_or_refusal_response("Check `gate.py` first and run `pytest`.") is False
 
     sticky = optimize.StickyFallbackTracker()
@@ -496,3 +505,213 @@ def test_report_reference_telemetry_aggregates_cleanly(tmp_path: Path) -> None:
         assert tel["by_model"][0]["top_diagnosis"] == "hit"
     finally:
         report.REPORT_DIR = orig_dir
+
+
+def test_report_windows_incremental_reads_and_rotation(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    import json
+
+    from true_moa import report
+
+    monkeypatch.setattr(report, "REPORT_DIR", tmp_path)
+    today = datetime.date.today()
+    older = today - datetime.timedelta(days=8)
+    row = {"event": "reference_call", "label": "fixture", "input_tokens": 13}
+    path = tmp_path / f"gate-{today:%Y%m%d}.jsonl"
+    (tmp_path / f"gate-{older:%Y%m%d}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf8")
+    path.write_text(json.dumps(row) + "\n" + '{"event":', encoding="utf8")
+    assert report.summary(1)["reference_telemetry"]["calls"] == 1
+    with path.open("a", encoding="utf8") as output:
+        output.write('"reference_retry"}\n')
+    assert report.summary(7)["counters"]["reference_retry"] == 1
+    assert report.summary(30)["reference_telemetry"]["calls"] == 2
+    assert report.summary(90)["reference_telemetry"]["total_input_tokens"] == 26
+    path.write_text('{"event":"reference_outage"}\n', encoding="utf8")
+    assert report.summary(1)["reference_telemetry"]["calls"] == 0
+    assert report.summary(1)["counters"]["reference_outage"] == 1
+
+    report.event("reference_retry", turn="delayed", attempt=1, delay_s=86400, retry_after_s=86400)
+    pending = report.summary(1)["turns"][0]
+    assert pending["outcome"] == "pending" and "actual_ms" not in pending["waits"][0]
+    report.event("reference_wait", turn="delayed", attempt=1, actual_ms=86401250, wait_result="slept")
+    report.event("advisor_turn", turn="delayed", attempts=2, outcome="accepted")
+    finished = report.summary(1)["turns"][0]
+    assert finished["outcome"] == "accepted" and len(finished["waits"]) == 1
+    wait = finished["waits"][0]
+    assert wait["delay_s"] == wait["retry_after_s"] == 86400 and wait["actual_ms"] == 86401250
+
+
+def test_retry_after_and_per_slot_failover(monkeypatch) -> None:
+    from true_moa import attempts, decisions, report, state
+
+    monkeypatch.setattr(report, "event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decisions, "_slot_identity", lambda slot: (slot["provider"], slot["model"]))
+    assert attempts.retry_after("2.5") == 2.5
+    assert attempts.retry_after("nan") == 0
+    assert attempts.retry_after("bad-date") == 0
+    slots = [{"provider": "test", "model": name} for name in ("first", "second")]
+    config = dict(state.DEFAULTS, enable_secondary_fallback=True, secondary_reference_model="test:x,test:y",
+                  fallback_trigger_attempts=2, ladder=[0, 0, 0])
+    decision = decisions._FanoutDecisionState(config=config, initial_slots=slots, aggregator=None,
+                                              preset_name="test", slot_label_fn=lambda slot: slot["model"])
+    first = decision.evaluate_batch([("first", "[failed: HTTP 401]", {}, True), ("second", "[failed: HTTP 503]", {}, True)],
+                                    attempt_num=1, retry_delays={0: 90, 1: 3})
+    assert [s["model"] for s in first["slots"]] == ["x", "second"]
+    assert first["delay_s"] == 3
+    second = decision.evaluate_batch([("x", "[failed: HTTP 503]", {}, True), ("second", "[failed: HTTP 503]", {}, True)],
+                                     attempt_num=2)
+    assert [s["model"] for s in second["slots"]] == ["x", "y"]
+    decision.deadline = 0.0
+    expired = decision.evaluate_batch([("x", "OK", {}, False), ("y", "OK", {}, False)], attempt_num=3)
+    assert expired["action"] == "abort" and expired["budget_capped"]
+
+
+def test_generic_forbidden_is_confirmed_per_route_without_shortening_transient_retries(monkeypatch) -> None:
+    from true_moa import decisions, report, state
+
+    monkeypatch.setattr(report, "event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decisions, "_slot_identity", lambda slot: (slot["provider"], slot["model"]))
+    primary = {"provider": "test", "model": "first"}
+
+    def start(**settings):
+        return decisions._FanoutDecisionState(
+            config=dict(state.DEFAULTS, ladder=[10, 15, 20, 30], **settings), initial_slots=[primary],
+            aggregator=None, preset_name="test", slot_label_fn=lambda slot: slot["model"],
+        )
+
+    def fail(decision, attempt, message="HTTP 403 Forbidden", delay=0):
+        text = f"[failed: {message}]"
+        return decision.evaluate_batch([("advisor", text, ("advisor", text, None), True)],
+                                       attempt_num=attempt, retry_delays={0: delay})
+
+    denied = start()
+    assert fail(denied, 1)["delay_s"] == 10
+    assert fail(denied, 2, "Error code: 403")["action"] == "abort"
+    for number in ("429", "502", "503", "504"):
+        noise = start()
+        assert fail(noise, 1)["action"] == "retry"
+        assert fail(noise, 2, f"HTTP 403 Forbidden request_id=abc{number}def")["action"] == "abort"
+    for detail in ("403 Forbidden: Cloudflare challenge", "HTTP 403 quota exceeded", "HTTP 503", "HTTP 4030"):
+        transient = start()
+        assert fail(transient, 1)["action"] == "retry"
+        assert fail(transient, 2, detail)["delay_s"] == 15
+        assert fail(transient, 3)["delay_s"] == 20
+    deferred = start()
+    assert fail(deferred, 1)["action"] == "retry"
+    assert fail(deferred, 2, delay=24)["delay_s"] == 24
+    assert fail(deferred, 3)["delay_s"] == 20
+    fallback = start(enable_secondary_fallback=True, secondary_reference_model="test:backup", fallback_trigger_attempts=5)
+    assert fail(fallback, 1)["slots"] == [primary]
+    switched = fail(fallback, 2)
+    assert switched["slots"][0]["model"] == "backup" and switched["delay_s"] == 0
+    assert fail(fallback, 3)["action"] == "retry"
+    assert fail(fallback, 4)["action"] == "abort"
+
+
+def test_settings_compensate_if_second_write_fails(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from true_moa import state
+
+    class Settings:
+        def __init__(self):
+            self.values = dict(state.DEFAULTS, secondary_reference_model="fixture:previous")
+
+        def get_config(self, key, default=None):
+            return self.values.get(key, default)
+
+        def set_config(self, key, value):
+            if key == "secondary_reference_model":
+                raise PermissionError("setting rejected")
+            self.values[key] = value
+
+    context = Settings()
+    monkeypatch.setattr(state, "_ctx_ref", context)
+    monkeypatch.setattr(state, "STATE_PATH", tmp_path / "state.json")
+    with pytest.raises(RuntimeError, match="setting rejected"):
+        state.save({"enable_secondary_fallback": True, "secondary_reference_model": "fixture:next"})
+    loaded = state.load()
+    assert loaded["enable_secondary_fallback"] is False
+    assert loaded["secondary_reference_model"] == "fixture:previous"
+
+
+def test_invalid_preset_fields_inherit_current_profile_values(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    state = _state()
+    path = tmp_path / "state.json"
+    monkeypatch.setattr(state, "STATE_PATH", path)
+    patch = {"max_elapsed_s": -5, "ladder": "broken", "custom_retries": "abc", "guard_empty_responses": 1,
+             "cooldown_s": 0, "enabled": False, "language": "vi", "min_healthy_references": 1}
+    base = {"max_elapsed_s": 16, "ladder": [2], "custom_retries": 4, "guard_empty_responses": False,
+            "cooldown_s": 40, "preset_overrides": [{"name": "quick", "settings": patch}]}
+    path.write_text(json.dumps(base), encoding="utf-8")
+    profile = state.load()
+    assert state.overrides_for("quick", profile) == {"cooldown_s": 0, "min_healthy_references": 1}
+    assert state.for_preset("quick", profile) == dict(profile, cooldown_s=0, min_healthy_references=1)
+    assert state.for_preset("other", profile) == profile
+
+
+def test_advisor_performance_uses_only_measured_and_priced_samples(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    import json
+    from decimal import Decimal
+
+    from true_moa import report
+
+    monkeypatch.setattr(report, "REPORT_DIR", tmp_path)
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
+    old = {"event": "reference_call", "label": "old", "latency_ms": 9999, "cost_usd": "33"}
+    (tmp_path / f"gate-{yesterday:%Y%m%d}.jsonl").write_text(json.dumps(old) + "\n", encoding="utf-8")
+    for elapsed, outcome, status, amount in (
+        (890, "failed", "unknown", 0), (40, "ok", "actual", "0.1"),
+        (60, "empty", "estimated", "0.2"), (10, "ok", "included", 0),
+    ):
+        report.event("reference_call", label="mock:a", latency_ms=elapsed, latency_source="worker",
+                     outcome=outcome, cost_status=status, cost_usd=amount, backup=elapsed == 10)
+    report.event("reference_call", label="mock:b", latency_ms=1, latency_source="batch", cost_status="actual", cost_usd="1e9999999")
+    report.event("advisor_turn", attempts=1, outcome="accepted")
+    report.event("advisor_turn", attempts=2, outcome="quorum")
+    report.event("advisor_turn", attempts=3, outcome="halt")
+    report.event("advisor_turn", attempts=2, outcome="interrupted")
+    report.event("reference_outage", attempts=3)
+    metrics = report.summary(7)["reference_telemetry"]
+    assert (metrics["calls"], metrics["timed_calls"], metrics["backup_calls"]) == (6, 4, 1)
+    assert (metrics["p50_ms"], metrics["p95_ms"], metrics["success_pct"]) == (40, 890, 50)
+    assert (metrics["recovered_runs"], metrics["retried_runs"], metrics["recovery_pct"]) == (1, 2, 50)
+    assert (metrics["priced_calls"], metrics["estimated_calls"], metrics["included_calls"]) == (3, 1, 1)
+    assert Decimal(metrics["cost_usd"]) == Decimal("0.3")
+    advisor, batch, legacy = metrics["by_model"]
+    assert advisor["p95_ms"] == 890 and advisor["failed"] == 2
+    assert batch["p50_ms"] is None and legacy["cost_usd"] is None and legacy["success_pct"] is None
+    assert report.summary(1)["reference_telemetry"]["calls"] == 5
+
+
+def test_benchmark_scores_complete_presets_and_separates_advisors() -> None:
+    import json
+    import subprocess
+    import sys
+
+    command = [sys.executable, "-B", str(REPO_ROOT / "tests" / "preset_benchmark.py")]
+    prompts = subprocess.check_output([*command, "--questions"], encoding="utf-8").splitlines()
+    cases = [json.loads(line) for line in prompts]
+    assert len(cases) == 16 and all(set(row) == {"suite", "case", "prompt"} for row in cases)
+    answers = [
+        22, 1125, 4, 44, ["D", "A", "C", "B"], False, 52, ["A", "B"],
+        {"mon": 5, "don": 2}, ["Ada", "Chen", "Bo"], {"ngay": None, "noi": "Huế", "gio": "09:30"},
+        [5, 6], [[1, 2, 3], [9, 2]], [1, 16, 49], ["C", "B"], [9, 4],
+    ]
+    responses = []
+    for i, (item, answer) in enumerate(zip(cases, answers, strict=True)):
+        row = {"suite": "true-moa-v1", "case": item["case"], "preset": "lab", "answer": json.dumps(answer)}
+        responses.append(json.dumps(dict(row, latency_ms=10 * (i + 1), cost_status="estimated", cost_usd="0.01")))
+        responses.append(json.dumps(dict(row, advisor="mock:x", answer="0" if i == 5 else row["answer"])))
+        responses.append(json.dumps(dict(row, preset="quick", answer="" if i < 4 else row["answer"])))
+    result = subprocess.check_output([*command, "--score", "-"], input="\n".join(responses), encoding="utf-8")
+    preset, advisor, quick = json.loads(result)
+    assert (preset["accuracy_pct"], preset["p50_ms"], preset["p95_ms"], preset["known_usd"]) == (100, 80, 160, "0.16")
+    assert (advisor["advisor"], advisor["missed"], advisor["known_usd"]) == ("mock:x", ["logic-en-1"], None)
+    assert (quick["accuracy_pct"], quick["correct_by_category"]["math"], quick["timed"]) == (75, 0, 0)
+    for rows, reason in ((responses[:-1], "missing cases"), (responses + responses[:1], "duplicate case")):
+        invalid = subprocess.run([*command, "--score", "-"], input="\n".join(rows), capture_output=True, encoding="utf-8")
+        assert invalid.returncode == 2 and reason in invalid.stderr and not invalid.stdout

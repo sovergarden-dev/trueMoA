@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Show effective attempt limits and advisor requirements for the inspected preset. Expand a run to compare planned retry delays, measured waits and provider retry times with individual call durations.
 - Doctor warns in English and Vietnamese when the aggregator, an enabled advisor or an active backup is absent from its provider's populated local catalog. The check preserves routing and quorum.
+- Add a network-free endurance test, a scheduled Electron regression on an isolated Hermes backend, and a bilingual 16-question offline comparison of recorded preset and advisor answers.
 - Add preset-specific settings with profile inheritance and confirmed reset in English and Vietnamese. Doctor checks model aliases, auxiliary fallback overlap, retry and cache limits, and integration compatibility.
 - Show advisor success, recovery after retries, backup calls, measured P50/P95 latency and known cost coverage in Desktop and the cache report.
 - Add an isolated, offline protection check, profile and integration health, ordered backup selection from the Hermes catalog, and advisor history with 1, 7, 30 and 90 day filters.
@@ -21,9 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Load filtered history separately and share provider lookups within each health check. Group backup and cache settings in a collapsible section and share keyboard and Save behavior across numeric inputs.
 - Isolate offline integration scenarios so an exception in one group still allows independent checks and cleanup to run.
-- Separate decision policy, advisor execution, cache control and request delivery from Hermes hook registration.
+- Separate decision policy, advisor execution, cache control and request delivery from Hermes hook registration. Exercise both pinned Hermes cores against a scripted loopback HTTP provider in CI.
 - Count rejected and retried advisor attempts, one-shot calls and per-worker durations. Merge daily totals incrementally and keep reading older reports.
-- Read current settings in bulk and save grouped updates with the Hermes configuration lock.
+- Read current settings in bulk and save grouped updates with the Hermes configuration lock. Run the isolated acceptance suite against two pinned Hermes versions in CI and report skipped native cases explicitly.
 
 ### Fixed
 
