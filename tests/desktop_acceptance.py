@@ -92,9 +92,10 @@ def main() -> None:
     with isolated_environment() as env, socket.socket() as endpoint:
         endpoint.bind(("127.0.0.1", 0))
         profile = Path(env["USERPROFILE"])
-        home = profile / ".hermes"
+        # Hermes reserves HOME/.hermes for live databases even when HOME itself is temporary.
+        home = Path(env["HERMES_HOME"])
         data = profile.parent / "user-data"
-        for path in (home, data, Path(env["APPDATA"]), Path(env["LOCALAPPDATA"])):
+        for path in (data, Path(env["APPDATA"]), Path(env["LOCALAPPDATA"])):
             path.mkdir(mode=0o700)
         stage(home, endpoint.getsockname()[1])
         window = {"x": 0, "y": 0, "width": 1050, "height": 880, "isMaximized": False}
@@ -114,7 +115,7 @@ def main() -> None:
         executable = Path(sys.executable)
         system_paths = [str(Path(env["WINDIR"]) / "System32"), env["WINDIR"]] if os.name == "nt" else ["/usr/bin", "/bin"]
         env.update(
-            HERMES_HOME=str(home), HERMES_TEST_ISOLATION=str(home), HERMES_DESKTOP_USER_DATA_DIR=str(data),
+            HERMES_DESKTOP_USER_DATA_DIR=str(data),
             HERMES_DESKTOP_IGNORE_EXISTING="1", HERMES_DESKTOP_ISOLATED_BACKEND="1",
             HERMES_DESKTOP_HERMES_ROOT=str(core), HERMES_DESKTOP_PYTHON=str(executable),
             HERMES_DESKTOP_APP_NAME=f"TrueMoA-{profile.parent.name}", HERMES_DESKTOP_SKIP_QUIT_CONFIRM="1",

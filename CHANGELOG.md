@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Show effective attempt limits and advisor requirements for the inspected preset. Expand a run to compare planned retry delays, measured waits and provider retry times with individual call durations.
 - Doctor warns in English and Vietnamese when the aggregator, an enabled advisor or an active backup is absent from its provider's populated local catalog. The check preserves routing and quorum.
-- Add a network-free endurance test, an isolated Electron regression with private runtime paths and redacted gateway startup diagnostics, and a bilingual 16-question offline comparison of recorded preset and advisor answers.
+- Add a network-free endurance test, an Electron regression with a dedicated test database outside the default profile and redacted gateway diagnostics, and a bilingual 16-question offline comparison of recorded preset and advisor answers.
 - Add preset-specific settings with profile inheritance and confirmed reset in English and Vietnamese. Doctor checks model aliases, auxiliary fallback overlap, retry and cache limits, and integration compatibility.
 - Show advisor success, recovery after retries, backup calls, measured P50/P95 latency and known cost coverage in Desktop and the cache report.
 - Add an isolated, offline protection check, profile and integration health, ordered backup selection from the Hermes catalog, and advisor history with 1, 7, 30 and 90 day filters.
