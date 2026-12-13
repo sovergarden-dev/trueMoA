@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Load filtered history separately and share provider lookups within each health check. Group backup and cache settings in a collapsible section and share keyboard and Save behavior across numeric inputs.
 - Isolate offline integration scenarios so an exception in one group still allows independent checks and cleanup to run.
-- Separate decision policy, advisor execution, cache control and request delivery from Hermes hook registration. Exercise both pinned Hermes cores against a scripted loopback HTTP provider in CI.
+- Separate decision policy, advisor execution, cache control and request delivery from Hermes hook registration. Run loopback HTTP checks using each pinned Hermes core's frozen dependency lock to honor its Pillow override.
 - Count rejected and retried advisor attempts, one-shot calls and per-worker durations. Merge daily totals incrementally and keep reading older reports.
 - Read current settings in bulk and save grouped updates with the Hermes configuration lock. Run the isolated acceptance suite against two pinned Hermes versions in CI and report skipped native cases explicitly.
 

@@ -66,15 +66,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Install the pinned Hermes core
-        run: python -m pip install ./hermes-core
+      - name: Install the dependencies locked by Hermes
+        working-directory: hermes-core
+        run: |
+          python -m pip install uv==0.13.5
+          uv sync --frozen --no-dev --no-install-project --python 3.14
       - name: Run isolated advisor recovery checks
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-core
           HERMES_DISABLE_LAZY_INSTALLS: '1'
         run: |
-          python selftest.py
-          python tests/http_acceptance.py
+          hermes-core/.venv/bin/python selftest.py
+          hermes-core/.venv/bin/python tests/http_acceptance.py
 
   desktop-regression:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
