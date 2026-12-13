@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Restore individual preset overrides from Desktop. Retry mode, fixed count and the manual ladder inherit together in one locked update.
+
 ### Changed
 
 - Reuse each message signature across adaptive turn and full-context comparisons.

@@ -97,6 +97,7 @@ def _live_modules() -> tuple[Any, Any, Any, Any, Any]:
 
 
 class SettingsPatchBody(BaseModel):
+    inherit_fields: list[str] | None = None
     language: str | None = None
     enabled: bool | None = None
     block_aggregator_fallback: bool | None = None
@@ -171,6 +172,15 @@ def apply_settings_patch(patch: dict[str, Any], preset: str = "", reset: bool = 
         raise ValueError(i18n_mod.msg("doctor_unknown_preset", lang=base["language"]))
     if reset and (not preset or patch):
         raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="preset"))
+    if "inherit_fields" in patch:
+        fields = patch["inherit_fields"]
+        if not preset or len(patch) != 1 or not isinstance(fields, list):
+            raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="inherit_fields"))
+        try:
+            state_mod.inherit_preset_fields(preset, fields)
+        except ValueError as exc:
+            raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="inherit_fields")) from exc
+        return build_dashboard_snapshot(preset=preset)
     if "preset_overrides" in patch or (preset and state_mod.GLOBAL_FIELDS.intersection(patch)):
         raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="preset"))
     current = state_mod.for_preset(preset, base)

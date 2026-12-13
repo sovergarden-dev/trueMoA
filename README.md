@@ -141,7 +141,7 @@ Edit True MoA settings in **Settings → Plugins → True MoA**, with slash comm
 
 ### Profile and preset settings
 
-Under **Settings → Plugins → True MoA → Settings for**, choose **Profile defaults** or a named Hermes preset. The main protection switch and language apply to the profile. Other edits in a preset apply to that preset alone. **Restore defaults** asks for confirmation before removing its overrides. The CLI and slash commands edit profile defaults. The health check uses the selected preset, or the active or default preset in the profile view.
+Under **Settings → Plugins → True MoA → Settings for**, choose **Profile defaults** or a named Hermes preset. The main protection switch and language apply to the profile. Other edits in a preset apply to that preset alone. Select **Use profile default** beside a custom setting to restore inheritance for that item. Retry mode, fixed count and manual waits reset together. **Restore defaults** asks for confirmation before removing every override in this preset. The CLI and slash commands edit profile defaults. The health check uses the selected preset, or the active or default preset in the profile view.
 
 The header shows the preset under inspection, its effective attempt limit and the required and active advisor counts. In the profile editor the retry controls show the inherited defaults. Use `/true-moa status` or `hermes true-moa status` to check the active or default preset. A preset with too few advisors reports **NOT READY** even if all nine integration points are installed.
 

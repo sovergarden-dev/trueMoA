@@ -50,6 +50,8 @@ const COPY = {
     inherit: 'This preset inherits every setting you leave at its profile default.',
     custom: 'Custom settings',
     reset: 'Restore defaults',
+    inheritField: 'Use profile default',
+    inheritLabel: title => 'Use profile default for ' + title,
     confirmReset: 'Reset this preset',
     cancel: 'Cancel',
     globalGate: 'The main protection switch and language apply to the whole profile.',
@@ -101,7 +103,7 @@ const COPY = {
     attemptsFailed: "Failed attempts",
     chooseFirst: "Choose or enter the backup models, then save before enabling failover.",
     readyCount: "Required / active advisors",
-    resultLabels: {"ok":"OK","accepted":"Accepted","empty":"Empty or refusal","halt":"Stopped","interrupted":"Cancelled","failed":"Failed","pending":"In progress","quorum":"Quorum met","reused":"Reused advice"},
+    resultLabels: {"late":"Late response","context_limit":"Task exceeds advisor window","cooldown":"Advisor paused","elapsed_budget":"Advisor time limit reached","ok":"OK","accepted":"Accepted","empty":"Empty or refusal","halt":"Stopped","interrupted":"Cancelled","failed":"Failed","pending":"In progress","quorum":"Quorum met","reused":"Reused advice"},
     pageSubtitle:
       'Keeps Mixture of Agents answers reliable. Failed advisor models are retried automatically, broken responses never pollute cache, and the turn stops safely instead of letting the main model guess alone.',
     badgeArmed: 'Armed',
@@ -252,6 +254,8 @@ const COPY = {
     inherit: 'Preset này dùng thiết lập chung cho các mục chưa chỉnh riêng.',
     custom: 'Thiết lập riêng',
     reset: 'Dùng lại thiết lập chung',
+    inheritField: 'Dùng thiết lập chung',
+    inheritLabel: title => 'Dùng thiết lập chung cho ' + title,
     confirmReset: 'Xác nhận đặt lại',
     cancel: 'Hủy',
     globalGate: 'Công tắc bảo vệ và ngôn ngữ áp dụng cho cả hồ sơ.',
@@ -303,7 +307,7 @@ const COPY = {
     attemptsFailed: "Lần gọi lỗi",
     chooseFirst: "Chọn hoặc nhập mô hình dự phòng rồi lưu trước khi bật.",
     readyCount: "Cố vấn cần có / đang bật",
-    resultLabels: {"ok":"Đạt","accepted":"Đủ cố vấn","empty":"Rỗng hoặc từ chối","halt":"Đã chặn","interrupted":"Đã hủy","failed":"Lỗi","pending":"Đang xử lý","quorum":"Đạt ngưỡng","reused":"Dùng lại ý kiến"},
+    resultLabels: {"late":"Phản hồi đến muộn","context_limit":"Yêu cầu vượt giới hạn ngữ cảnh","cooldown":"Cố vấn đang tạm nghỉ","elapsed_budget":"Hết thời gian dành cho cố vấn","ok":"Đạt","accepted":"Đủ cố vấn","empty":"Rỗng hoặc từ chối","halt":"Đã chặn","interrupted":"Đã hủy","failed":"Lỗi","pending":"Đang xử lý","quorum":"Đạt ngưỡng","reused":"Dùng lại ý kiến"},
     pageSubtitle:
       'Giữ câu trả lời Mixture of Agents luôn đáng tin cậy. Cố vấn gặp lỗi sẽ được tự động thử lại, phản hồi lỗi không bao giờ lưu vào bộ nhớ đệm, và lượt chat dừng an toàn thay vì để mô hình chính tự đoán một mình.',
     badgeArmed: 'Đang bật',
@@ -611,7 +615,8 @@ function RunHistory({ runs, t, lang }) {
       ...(run.waits || []).map(wait => h('div', { key: 'wait-' + wait.attempt, className: 'pl-3 py-1 text-muted-foreground tabular-nums' },
         waitSummary(wait, t, lang)
       )),
-      !run.calls.length && run.failed && h('p', { className: 'pl-3 text-muted-foreground' }, run.failed.join(', '))
+      Array.isArray(run.failed) && h('p', { className: 'pl-3 text-muted-foreground' },
+        run.failed.map(reason => t.resultLabels[reason] || reason).join(' · '))
     ))
   )
 }
@@ -759,13 +764,13 @@ function TrueMoASettingsPage({ ctx }) {
   return h(ProfileSettings, { ctx, key: profile || 'default', profile })
 }
 
-function overrideLabels(fields, t) {
+function overrideGroups(fields, t) {
   const titles = {
     block_aggregator_fallback: t.blockSelfLabel,
     min_healthy_references: t.quorumTitle,
     sync_hermes_retries: t.retryModeTitle,
     custom_retries: t.retryModeTitle,
-    ladder: t.manualTitle,
+    ladder: t.retryModeTitle,
     max_wait_budget_s: t.budgetTitle,
     max_elapsed_s: t.elapsed,
     cooldown_s: t.cooldown,
@@ -780,7 +785,12 @@ function overrideLabels(fields, t) {
     concise_advisory: t.conciseLabel,
     guard_empty_responses: t.emptyGuardLabel
   }
-  return [...new Set(fields.map(key => titles[key] || key))].join(' · ')
+  const groups = new Map()
+  for (const field of fields) {
+    const key = ['custom_retries', 'ladder'].includes(field) ? 'sync_hermes_retries' : field
+    groups.set(key, titles[key] || key)
+  }
+  return [...groups]
 }
 
 function ProfileSettings({ ctx, profile }) {
@@ -1020,13 +1030,27 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
             ...snapshot.presets.map(name => h(SelectItem, { value: 'preset:' + name, key: name }, name))
           ))
         }),
-        preset && snapshot.overrides.length > 0 && h('div', { className: 'flex flex-wrap items-center gap-2 text-xs text-muted-foreground' },
-          h('span', null, t.custom + ' · ' + overrideLabels(snapshot.overrides, t)),
-          h(Button, {
-            size: 'sm', variant: 'outline', disabled: busy,
-            onClick: () => confirmReset ? patchMutation.mutate({ reset: true, toastText: t.savedToast }) : setConfirmReset(true)
-          }, confirmReset ? t.confirmReset : t.reset),
-          confirmReset && h(Button, { size: 'sm', variant: 'ghost', onClick: () => setConfirmReset(false) }, t.cancel)
+        preset && snapshot.overrides.length > 0 && h('div', { className: 'grid gap-2 text-xs text-muted-foreground' },
+          h('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
+            h('span', { className: 'font-medium' }, t.custom),
+            h('div', { className: 'flex items-center gap-2' },
+              h(Button, {
+                size: 'sm', variant: 'outline', disabled: busy,
+                onClick: () => confirmReset ? patchMutation.mutate({ reset: true, toastText: t.savedToast }) : setConfirmReset(true)
+              }, confirmReset ? t.confirmReset : t.reset),
+              confirmReset && h(Button, { size: 'sm', variant: 'ghost', onClick: () => setConfirmReset(false) }, t.cancel)
+            )
+          ),
+          ...overrideGroups(snapshot.overrides, t).map(([field, title]) =>
+            h('div', { key: field, className: 'flex flex-wrap items-center justify-between gap-2' },
+              h('span', null, title),
+              h(Button, {
+                size: 'sm', variant: 'ghost', disabled: busy || confirmReset,
+                'aria-label': t.inheritLabel(title),
+                onClick: () => commitPatch({ inherit_fields: [field] })
+              }, t.inheritField)
+            )
+          )
         )
       ),
       h(ToggleRow, {

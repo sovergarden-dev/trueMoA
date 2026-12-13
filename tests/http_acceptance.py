@@ -94,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         text = "answer-" + name if model == "main" else f"advice-{name}-{model}"
         if model == "main" and name == "EMPTYSSE":
             text = ""
-        if model == "alpha" and (name == "EMPTY" or (name in {"RECOVER", "SWITCH"} and count == 1)):
+        if model == "alpha" and (name in {"EMPTY", "PAUSE"} or (name in {"RECOVER", "SWITCH"} and count == 1)):
             text = ""
         result = {"id": "fixture", "model": model, "created": 1, "object": "chat.completion"}
         if request.get("stream"):
@@ -184,6 +184,7 @@ def _concurrent_writer() -> None:
     with patch.object(plugins_state, "_locked_plugin_state", before_lock):
         state.save_preset("lab", {"max_elapsed_s": 62})
         state.save_preset("second", {"custom_retries": 4})
+        state.inherit_preset_fields("lab", ["cooldown_s"])
         state.save_preset("lab", {}, reset=True)
 
 
@@ -194,13 +195,21 @@ def _check_interleaved_updates(package: Any) -> None:
     ) as child, ThreadPoolExecutor(max_workers=1) as reader:
         assert child.stdout and child.stdin
         try:
-            for index, (preset, changes) in enumerate((("lab", {"cooldown_s": 23}), ("lab", {"max_wait_budget_s": 17}), ("second", {"cooldown_s": 19}))):
+            simultaneous = (
+                ("lab", {"cooldown_s": 23}), ("lab", {"max_wait_budget_s": 17}),
+                ("lab", {"adaptive_max_interval": 6}), ("second", {"cooldown_s": 19}),
+            )
+            for index, (preset, changes) in enumerate(simultaneous):
                 assert reader.submit(child.stdout.readline).result(timeout=15).strip() == "ready"
                 snapshot = json.loads(package.state.resolve_state_path().read_text(encoding="utf-8"))
                 if index:
                     lab = package.state.overrides_for("lab", snapshot)
-                    assert lab["cooldown_s"] == 23 and lab["max_elapsed_s"] == 62
-                    if index == 2:
+                    assert lab["max_elapsed_s"] == 62
+                    if index < 3:
+                        assert lab["cooldown_s"] == 23
+                    else:
+                        assert "cooldown_s" not in lab and lab["adaptive_max_interval"] == 6
+                    if index >= 2:
                         assert lab["max_wait_budget_s"] == 17
                         assert package.state.overrides_for("second", snapshot) == {"custom_retries": 4}
                 package.state.save_preset(preset, changes)
@@ -352,6 +361,17 @@ def _run_cases(server: Provider, folder: Path) -> int:
         success("reports omit request text, responses and credentials")
         _check_interleaved_updates(package)
         success("concurrent writers preserve fields, separate presets and scoped resets")
+        package.save({"custom_retries": 0, "ladder": [1], "cooldown_s": 60, "enable_secondary_fallback": False})
+        metrics = package.report.summary()["reference_telemetry"]
+        turn("PAUSE", package, blocked=True)
+        held = moa_loop.MoAChatCompletions("lab").prepare([{"role": "user", "content": "TASK_PAUSED"}])
+        assert held["_true_moa_outage"]["attempts"] == 0 and "PAUSED" not in server.posts
+        summary = package.report.summary()
+        assert [t["attempts"] for t in summary["turns"][:2]] == [0, 1]
+        assert not any(t["waits"] for t in summary["turns"][:2])
+        for metric in ("retried_runs", "recovered_runs"):
+            assert summary["reference_telemetry"][metric] == metrics[metric]
+        success("cooldown suppresses redundant waits and records only dispatched calls")
         return len(passed)
     finally:
         for manager in reversed(managers):

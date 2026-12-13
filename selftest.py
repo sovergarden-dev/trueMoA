@@ -170,6 +170,17 @@ def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[st
             api.apply_settings_patch({field: value}, preset=name)
         except ValueError:
             rejected += 1
+    invalid_inheritance = 0
+    for selected, fields in (("", ["ladder"]), (name, []), (name, ["language"]), (name, ["invalid"])):
+        try:
+            api.apply_settings_patch({"inherit_fields": fields}, preset=selected)
+        except ValueError:
+            invalid_inheritance += 1
+    state.save_preset(name, {"custom_retries": 3, "sync_hermes_retries": False, "ladder": [0]})
+    inherited = api.api_patch_settings(api.SettingsPatchBody(inherit_fields=["ladder"]), preset=name)
+    check("Resetting the schedule keeps unrelated preset fields and rejects invalid scope",
+          invalid_inheritance == 4 and inherited["overrides"] == ["min_healthy_references"]
+          and inherited["settings"]["custom_retries"] == 1 and inherited["settings"]["ladder"] == common["settings"]["ladder"])
     restored = api.apply_settings_patch({}, preset=name, reset=True)
     check("S3 unknown presets and scoped global changes are rejected, reset restores inheritance",
           rejected == 6 and restored["overrides"] == [] and restored["settings"] == common["settings"]
@@ -189,6 +200,16 @@ def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[st
               and "fallback_chain" in checks["routing"]["detail"] and "alias:" in checks["routing"]["detail"]
               and "10s" in checks["ladder"]["detail"] and "2 failures" in checks["ladder"]["detail"]
               and "300s" in checks["cache_efficiency"]["detail"])
+        shared = dict(preset, aggregator={"provider": "alias", "model": ref["model"]})
+        shared_host = {"moa": {"presets": {name: shared}}}
+        disabled = dict(state.DEFAULTS, block_aggregator_fallback=False)
+        warning = doctor.run_structured(config=disabled, host_config=shared_host, telemetry={})
+        blocked = doctor.run_structured(config=state.DEFAULTS, host_config=shared_host, telemetry={})
+        repeated = {"moa": {"presets": {name: dict(shared, reference_models=[ref, ref])}}}
+        duplicate = doctor.run_structured(config=disabled, host_config=repeated, telemetry={})
+        check("Doctor only permits shared aggregator roles when explicitly configured",
+              warning["ready"] and any(c["id"] == "routing" and c["level"] == "warn" for c in warning["checks"])
+              and not blocked["ready"] and not duplicate["ready"])
 
 
 def _check_provider_policies() -> None:

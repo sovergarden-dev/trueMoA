@@ -53,6 +53,7 @@ DEFAULTS: dict[str, Any] = {
     "preset_overrides": [],
 }
 GLOBAL_FIELDS = frozenset({"enabled", "language", "preset_overrides"})
+RETRY_FIELDS = frozenset({"sync_hermes_retries", "custom_retries", "ladder"})
 
 _VI_ALIASES = frozenset({"vi", "vn", "vi-vn", "vietnamese", "tiếng việt", "tieng viet"})
 _EN_ALIASES = frozenset({"en", "en-us", "en-gb", "english", "tiếng anh", "tieng anh"})
@@ -432,6 +433,15 @@ def one_shot_preset(preset: dict[str, Any]) -> str:
     from . import routes
 
     return routes.one_shot(routes.host_config(), preset).name
+
+
+def inherit_preset_fields(name: str, fields: list[str]) -> dict[str, Any]:
+    if not fields or any(not isinstance(key, str) for key in fields):
+        raise ValueError("Invalid preset fields")
+    keys = set(fields)
+    if not RETRY_FIELDS.isdisjoint(keys):
+        keys.update(RETRY_FIELDS)
+    return save_preset(name, dict.fromkeys(keys))
 
 
 def save_preset(name: str, patch: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:

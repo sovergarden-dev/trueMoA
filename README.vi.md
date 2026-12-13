@@ -141,7 +141,7 @@ Bạn có thể chỉnh True MoA trong **Settings → Plugins → True MoA**, b�
 
 ### Thiết lập theo hồ sơ và preset
 
-Tại **Settings → Plugins → True MoA → Áp dụng cho**, chọn **Thiết lập chung** hoặc tên một preset của Hermes. Công tắc bảo vệ nghiêm ngặt và ngôn ngữ áp dụng cho cả hồ sơ. Khi chọn preset, các thay đổi khác chỉ áp dụng cho preset đó. Nút **Dùng lại thiết lập chung** yêu cầu xác nhận trước khi xóa các thiết lập riêng. CLI và lệnh trong chat chỉnh thiết lập chung. Mục kiểm tra sức khỏe xét preset đang chọn. Ở phần thiết lập chung, mục này xét preset đang dùng hoặc preset mặc định của Hermes.
+Tại **Settings → Plugins → True MoA → Áp dụng cho**, chọn **Thiết lập chung** hoặc tên một preset của Hermes. Công tắc bảo vệ nghiêm ngặt và ngôn ngữ áp dụng cho cả hồ sơ. Khi chọn preset, các thay đổi khác chỉ áp dụng cho preset đó. Chọn **Dùng thiết lập chung** cạnh một mục để mục đó nhận lại giá trị chung. Chế độ thử lại, số lần gọi cố định và lịch chờ thủ công được khôi phục cùng nhau. Nút **Dùng lại thiết lập chung** yêu cầu xác nhận trước khi đặt lại toàn bộ preset. CLI và lệnh trong chat chỉnh thiết lập chung. Mục kiểm tra sức khỏe xét preset đang chọn. Ở phần thiết lập chung, mục này xét preset đang dùng hoặc preset mặc định của Hermes.
 
 Đầu trang hiển thị preset đang kiểm tra, số lần gọi tối đa thực tế, số cố vấn cần có và số đang bật. Khi chỉnh **Thiết lập chung**, phần lịch thử lại hiển thị giá trị mặc định của hồ sơ. Dùng `/true-moa status` hoặc `hermes true-moa status` để xem preset đang dùng hoặc preset mặc định. Khi thiếu cố vấn, trạng thái là **CHƯA SẴN SÀNG** ngay cả khi cả 9 điểm chặn đã hoạt động.
 
