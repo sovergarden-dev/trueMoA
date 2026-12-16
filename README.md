@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes-Plugin-blueviolet.svg)](https://hermes-agent.nousresearch.com)
 [![Version](https://img.shields.io/badge/version-1.9.0-green.svg)](CHANGELOG.md)
-[![Architecture: Fail-Closed](https://img.shields.io/badge/Architecture-Fail--Closed-red.svg)](#architecture)
+[![Architecture: Fail-Closed](https://img.shields.io/badge/Architecture-Fail--Closed-red.svg)](#architectural-seams--guarantees)
 
 [ **English** ](README.md) | [ **Tiếng Việt** ](README.vi.md)
 
