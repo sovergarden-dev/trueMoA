@@ -1,6 +1,6 @@
 # Strategic Advisor
 
-> updated 2026-12-16 · v1.8.1
+> updated 2026-12-16 · v1.9.0
 
 Strategic Advisor (`advisor_mode: strategic`) splits each Hermes MoA preset into a **Worker** (the preset's aggregator) that performs routine steps directly and one or more **Advisors** (the preset's enabled reference models) consulted in fresh contexts on demand or at selected checkpoints. Classic MoA remains the default on existing profiles.
 

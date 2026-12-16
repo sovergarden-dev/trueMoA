@@ -1,6 +1,6 @@
 # True MoA 1.9.0 Plan
 
-Execution and local certification record for True MoA 1.9.0 (Adjusted Option A) on top of `1.8.1` (`46f04c6c600c462853b257550a47da36d4984a11`). Source version strings remain `1.8.1` until release mint.
+Execution and local certification record for True MoA 1.9.0 (Adjusted Option A) on top of `1.8.1` (`46f04c6c600c462853b257550a47da36d4984a11`). Minted as `1.9.0` on 2026-12-16.
 
 ## Scope & Status
 
@@ -11,10 +11,9 @@ Execution and local certification record for True MoA 1.9.0 (Adjusted Option A) 
 - [x] Upgrade test suite and benchmark harness (`selftest.py`, `tests/*`): all 8 acceptance gate groups, `RULE-test.md` assertion fixes, and per-role `tool-loop-v1` benchmark scoring (`worker_usage`/`advisor_usage`, `cost_status`).
 - [x] Complete Phase 4 independent Codex `gpt-6.3-astra` diff red-team audit and close all confirmed findings (2 P1: eviction causal rank floor and atomic `before_release` approval handoff; 2 P2: spliced DAG cycle rejection and bounded 2,048-entry `seen_attempt_ids` LRU with atomic single-claim `reference_call`; 2 cleanups: 120s HTTP acceptance timeout headroom and unused `shell_release_unverified_post` key removal), spot-audited PASS.
 - [x] Pass Phase 5 independent local certification: 29/29 full matrix checks across all 6 archived Hermes cores (`v0.23.0` to `v1.0.3`), 16/16 Hermes `v1.0.3` adversarial runtime probes, Windows Electron Desktop E2E (11/11), 10,000-turn Classic and Strategic soaks, and all static/lint/hygiene checks.
-- [ ] Stage new `docs/` files (`docs/index.md`, `docs/feat/strategic-advisor.md`, `docs/plan/true-moa-1.9.0.md`) so `plan_lint.py` exits 0 with zero `[UNTRACKED]` notices.
-- [ ] Mint `1.9.0` across `plugin.yaml`, `dashboard/manifest.json`, `true_moa/gate.py`, `README.md`, `README.vi.md`, and `CHANGELOG.md`, move this plan to `docs/plan/done/`, and commit/tag/push when authorized.
-- [ ] Verify Linux/Ubuntu GitHub Actions CI after push.
-- [ ] Run optional live paid-provider benchmark (`true-moa-v1` / `tool-loop-v1`) if owner authorizes API quota.
+- [x] Track the new `docs/` files (`docs/index.md`, `docs/feat/strategic-advisor.md`, `docs/plan/done/true-moa-1.9.0.md`) so `plan_lint.py` exits 0 with zero `[UNTRACKED]` notices.
+- [x] Mint `1.9.0` across `plugin.yaml`, `dashboard/manifest.json`, `true_moa/gate.py`, `README.md`, `README.vi.md`, `CHANGELOG.md`, and the `docs/feat/strategic-advisor.md` stamp, and move this plan to `docs/plan/done/`.
+- [-] Live paid-provider benchmark (`true-moa-v1` / `tool-loop-v1`) skipped: owner release scope excludes paid API quota.
 
 ## Phase 5 Local Certification (2026-12-16)
 
@@ -40,4 +39,4 @@ Execution and local certification record for True MoA 1.9.0 (Adjusted Option A) 
 - **10,000-Turn Soak (`tests/soak.py`, warmup 256, 4.0 MiB ceiling):** Classic PASS (`growth=0.324 MiB`, flat `1.411-1.412 MiB` turns 2,000 to 10,000; 7,500 delivered, 2,500 blocked, 2,500 recovered); Strategic PASS (`growth=1.004 MiB`, `reserved=0`, flat `1.229-1.231 MiB` turns 3,000 to 10,000; 10,000 workers, 10,000 calls).
 - **Adversarial Hermes `v1.0.3` Probes:** 16/16 PASS against real `tools.terminal_tool_result.finalize_foreground_result` and `PluginManager` (exit 0).
 - **Static & Hygiene Gates:** `ruff 0.17.5 check --no-cache .`, `mypy 1.15.0` (23 files, 0 issues), `pytest -q -rs tests/test_static_contract.py` (51 passed, 0 skipped), `node --check desktop/plugin.js` and `tests/desktop_acceptance.cjs`, `tests/preset_benchmark.py` (`true-moa-v1` and `tool-loop-v1`), `scythe.py` (57 files, 0 hits), `suite_lint.py`, `release_lint.py --latest`, and `git diff --check` all exited 0.
-- **Offline Boundary:** All local acceptance used isolated profiles and mock loopback providers (0 paid API quota spent); live paid-provider model quality/token savings and Linux/Ubuntu GitHub Actions CI remain unmeasured offline.
+- **Offline Boundary:** All local acceptance used isolated profiles and mock loopback providers (0 paid API quota spent); live paid-provider model quality/token savings remain unmeasured offline. Linux/Ubuntu GitHub Actions CI runs after the release push and is watched with `gh run watch`.
