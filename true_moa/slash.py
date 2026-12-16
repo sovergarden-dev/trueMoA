@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from . import doctor, gate, i18n, report, state
 
@@ -92,17 +93,20 @@ def configure_fallback(tokens: list[str]) -> tuple[bool, str]:
         return False, i18n.msg("fb_moa_forbidden", lang=lang)
 
     normalized_spec = ", ".join(f"{entry['provider']}:{entry['model']}" for entry in chain)
-    try:
-        doctor.validate_backups(normalized_spec, lang)
-    except ValueError as exc:
-        return False, str(exc)
     patch: dict[str, object] = {
         "enable_secondary_fallback": True,
         "secondary_reference_model": normalized_spec,
     }
     if trigger is not None:
         patch["fallback_trigger_attempts"] = trigger
-    cfg = state.save(patch)
+
+    def validate(config: dict[str, Any]) -> None:
+        doctor.validate_backup_settings(config, patch)
+
+    try:
+        cfg = state.save(patch, validate=validate)
+    except ValueError as exc:
+        return False, str(exc)
     return True, i18n.msg("fb_armed", lang=lang, models=cfg["secondary_reference_model"], attempts=cfg["fallback_trigger_attempts"])
 
 
@@ -225,6 +229,10 @@ def format_cache_telemetry() -> str:
         for k, v in sorted(miss_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
         if v > 0
     ]
+    def average(metrics: dict[str, Any], field: str, unit: str = "") -> str:
+        value = metrics.get(field)
+        return f"{value:,}{unit}" if value is not None else "—"
+
     by_model = tel.get("by_model") or []
     model_lines = [
         i18n.msg(
@@ -233,8 +241,8 @@ def format_cache_telemetry() -> str:
             label=item["label"],
             calls=int(item["calls"]),
             hit_pct=float(item["cache_hit_pct"]),
-            avg_out=int(item["avg_output_tokens"]),
-            latency_ms=int(item["avg_latency_ms"]),
+            avg_out=average(item, "avg_measured_output_tokens"),
+            latency_ms=average(item, "avg_latency_ms", " ms"),
             diag=i18n.msg("diag_" + str(item["top_diagnosis"]), lang=lang),
         )
         for item in by_model
@@ -254,9 +262,16 @@ def format_cache_telemetry() -> str:
             price = i18n.msg("cost_estimated", lang=lang, price=price)
     latency = f"{tel['p50_ms']} / {tel['p95_ms']} ms" if tel["timed_calls"] else "—"
     recovery = f"{tel['recovered_runs']}/{tel['retried_runs']}" if tel["retried_runs"] else "—"
+    legacy = tel["uncertain_usage_calls"]
+    paired = tel["reasoning_output_calls"]
+    percent = tel["measured_reasoning_pct"]
+    reasoning = f"{percent:.1f}%" if percent is not None else "—"
+    if 0 < paired < calls:
+        reasoning += f" · {paired}/{calls}"
     return i18n.msg(
         "cache_report",
         price=price, priced=tel["priced_calls"], latency=latency, recovery=recovery, backups=tel["backup_calls"],
+        legacy_usage=(" · " + i18n.msg("legacy_usage", lang=lang, count=legacy)) if legacy else "",
         success=f"{tel['success_pct']}%" if tel["classified_calls"] else "—",
         lang=lang,
         days=summary["days"],
@@ -269,10 +284,10 @@ def format_cache_telemetry() -> str:
         input_tokens=int(tel.get("total_input_tokens") or 0),
         cache_write=int(tel.get("total_cache_write_tokens") or 0),
         prefix_pct=float(tel.get("avg_prefix_match_pct") or 0.0),
-        latency_ms=int(tel.get("avg_latency_ms") or 0),
-        output_tokens=int(tel.get("total_output_tokens") or 0),
-        avg_out=int(tel.get("avg_output_tokens") or 0),
-        reasoning_pct=float(tel.get("avg_reasoning_pct") or 0.0),
+        latency_ms=average(tel, "avg_latency_ms", " ms"),
+        output_tokens=average(tel, "total_output_tokens") if tel["output_calls"] else "—",
+        avg_out=average(tel, "avg_measured_output_tokens"),
+        reasoning_pct=reasoning,
         trims=counters.get("chunked_trim_applied", 0),
         empty_rej=counters.get("empty_response_rejected", 0),
         diag_summary=", ".join(diag_parts) or none_tag,
@@ -286,7 +301,7 @@ def _status_block() -> str:
     preset, _ = doctor.active_preset(host)
     cfg = state.for_preset(preset, base)
     lang = i18n.active_language(cfg)
-    info = gate.status(cfg)
+    info = gate.status(cfg, host_config=host, base_config=base, selected_preset="")
     summary = report.summary()
     health = doctor.run_structured(lang, config=base, host_config=host, status=info, telemetry=summary)
     counters = summary["counters"]
@@ -331,6 +346,8 @@ def _status_block() -> str:
         concise=on_tag if info.get("concise_advisory") else off_tag,
         empty=on_tag if info.get("guard_empty_responses", True) else off_tag,
     )
+    if health.get("capabilities"):
+        smart_desc = health["capabilities"]["label"]
     text = i18n.msg(
         "status_block",
         lang=lang,
@@ -368,6 +385,13 @@ def _status_block() -> str:
         extra = [i18n.msg("status_compat_failed", lang=lang, error=info["compat_error"])]
         extra.extend(f"                  · {item}" for item in info["compat_missing"])
         return text + "\n" + "\n".join(extra)
+    if cfg["advisor_mode"] == "strategic":
+        text += "\n" + i18n.msg("advisor_status", lang=lang, mode=i18n.msg("strategic_mode_label", lang=lang), budget=cfg["advisor_budget"],
+                                simulation=on_tag if cfg["simulate_advisor"] else off_tag)
+        text += "\n" + health["capabilities"]["detail"]
+    else:
+        text += "\n" + i18n.msg("classic_preview", lang=lang, configured=health["configured_attempts"],
+                                attempts=health["attempts"], wait=health["preview"]["total_sleep_s"])
     return text
 
 

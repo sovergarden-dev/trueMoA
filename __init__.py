@@ -1,11 +1,12 @@
 """True MoA plugin entry point.
 
-Registers three things and gets out of the way:
+Registers the following Hermes integrations:
 
 * the gate itself (see ``true_moa.gate``) — verified against the running core and
   applied in-process only, restored on unload;
 * ``/true-moa`` — the live switch and status card, from the chat;
 * ``hermes true-moa`` — the same from a shell.
+* Strategic Advisor consultation and release checkpoints.
 
 If Hermes ever changes the internals the gate depends on, ``install()`` refuses
 to patch anything and reports the mismatch through ``/true-moa status``: MoA then
@@ -20,13 +21,15 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
-    from .true_moa import cli, gate, report, slash, state
+    from .true_moa import checkpoints, cli, gate, report, slash, state, strategic
 
     state.migrate_legacy_state()
     report.migrate_legacy_reports()
     state.bind_context(ctx)
     state.load()
     def _cleanup() -> None:
+        strategic.clear()
+        checkpoints.bind(None)
         gate.deactivate_native_hooks()
         gate.uninstall()
         state.bind_context(None)
@@ -37,6 +40,8 @@ def register(ctx) -> None:
         logger.debug("true-moa: no unload hook available (%s)", exc)
 
     is_validate_probe = getattr(ctx, "plugin_id", "") == "hermes_validate_probe_plugin"
+    if not is_validate_probe:
+        checkpoints.bind(ctx)
     if not is_validate_probe and gate.native_hooks_supported():
         result = gate.activate_native_hooks(ctx)
     else:

@@ -11,9 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import threading
 import time
 from collections import OrderedDict, deque
+from contextvars import ContextVar
 from typing import Any
 
 CONCISE_ADVISORY_MARKER = "[True MoA Concise Advisory Mode]"
@@ -132,8 +134,6 @@ class PrefixTracker:
         input_tokens = max(0, int(usage.get("input_tokens") or 0))
         cache_read_tokens = max(0, int(usage.get("cache_read_tokens") or 0))
         cache_write_tokens = max(0, int(usage.get("cache_write_tokens") or 0))
-        output_tokens = max(0, int(usage.get("output_tokens") or 0))
-        reasoning_tokens = max(0, int(usage.get("reasoning_tokens") or 0))
         prompt_tokens = input_tokens + cache_read_tokens + cache_write_tokens
         cache_hit_pct = round(100.0 * cache_read_tokens / prompt_tokens, 1) if prompt_tokens > 0 else 0.0
 
@@ -184,11 +184,11 @@ class PrefixTracker:
             "label": str(label or ""),
             "model_key": norm_model,
             "prompt_tokens": prompt_tokens,
-            "input_tokens": input_tokens,
+            "input_tokens": input_tokens if "input_tokens" in usage else None,
             "cache_read_tokens": cache_read_tokens,
             "cache_write_tokens": cache_write_tokens,
-            "output_tokens": output_tokens,
-            "reasoning_tokens": reasoning_tokens,
+            "output_tokens": usage.get("output_tokens"),
+            "reasoning_tokens": usage.get("reasoning_tokens"),
             "cache_hit_pct": cache_hit_pct,
             "prefix_match_pct": prefix_match_pct,
             "gap_s": gap_s,
@@ -224,25 +224,544 @@ def _extract_tool_result_segments(messages: list[dict[str, Any]]) -> list[str]:
     return segments
 
 
-def has_tool_error_signal(messages: list[dict[str, Any]]) -> bool:
-    """Return True when new tool-result blocks show a concrete failure or traceback."""
-    for seg in _extract_tool_result_segments(messages):
-        if _TOOL_ERROR_SIGNAL_RE.search(seg.strip()):
-            return True
+BUILD_CHECKS = ("tests", "ci")
+CHECK_FIELDS = (*BUILD_CHECKS, "artifact_verified")
+PENDING = {"queued", "pending", "running", "waiting", "in_progress", "in progress", "in-progress", "started", "scheduled"}
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_SUBSHELLS = frozenset({"bash", "sh", "zsh", "dash", "pwsh", "powershell"})
+_BENIGN_EXIT_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack", "diff", "colordiff", "test", "["})
+_READONLY_SHELL_COMMANDS = frozenset({
+    "ls", "dir", "cat", "head", "tail", "stat", "file", "which", "where", "pwd",
+    "rg", "grep", "egrep", "fgrep", "diff", "colordiff", "test", "[", "wc", "find", "fd",
+})
+_READONLY_GIT_SUBCOMMANDS = frozenset({"status", "log", "show", "diff", "diff-index", "diff-files", "rev-parse"})
+_BENIGN_GIT_SUBCOMMANDS = frozenset({"diff", "diff-index", "diff-files"})
+_GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"})
+_FIND_MUTATING_FLAGS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"})
+_FD_MUTATING_FLAGS = frozenset({"-x", "--exec", "-X", "--exec-batch"})
+_BENIGN_CONFLICT_RE = re.compile(r"\b(contradict\w*|mismatch|unexpected result|mâu thuẫn|không khớp|sai lệch)\b", re.I)
+
+
+def executable_name(token: str) -> str:
+    base = re.split(r"[/\\]", token)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        base = base.removesuffix(suffix)
+    return base
+
+
+def has_unquoted_redirection(command_line: str) -> bool:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command_line)
+    while i < n:
+        ch = command_line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single:
+            if ch == "`" or (ch == "$" and i + 1 < n and command_line[i + 1] == "("):
+                return True
+            if not in_double and ch in (">", "<") and (ch == ">" or (i + 1 < n and command_line[i + 1] == "(")):
+                return True
+        i += 1
     return False
+
+
+def _skip_flag_value(tokens: list[str], idx: int, value_flags: frozenset[str]) -> int:
+    tok = tokens[idx]
+    flag, sep, _ = tok.partition("=")
+    if not sep and flag in value_flags and idx + 1 < len(tokens):
+        return idx + 2
+    return idx + 1
+
+
+def strip_shell_wrappers(tokens: list[str]) -> list[str]:
+    cur = list(tokens)
+    for _ in range(16):
+        if not cur:
+            return []
+        if _ENV_ASSIGN_RE.match(cur[0]):
+            cur = cur[1:]
+            continue
+        exe = executable_name(cur[0])
+        if exe == "env":
+            idx = 1
+            split_extra: list[str] = []
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if _ENV_ASSIGN_RE.match(tok):
+                    idx += 1
+                    continue
+                if tok in ("-S", "--split-string") and idx + 1 < len(cur):
+                    try:
+                        split_extra = shlex.split(cur[idx + 1], posix=True)
+                    except ValueError:
+                        split_extra = []
+                    idx += 2
+                    break
+                if tok.startswith("--split-string="):
+                    try:
+                        split_extra = shlex.split(tok.partition("=")[2], posix=True)
+                    except ValueError:
+                        split_extra = []
+                    idx += 1
+                    break
+                if tok.startswith("-"):
+                    idx = _skip_flag_value(cur, idx, frozenset({"-u", "--unset", "-C", "--chdir"}))
+                    continue
+                break
+            cur = [*split_extra, *cur[idx:]]
+            continue
+        if exe == "command":
+            idx = 1
+            inspect_only = False
+            while idx < len(cur) and cur[idx].startswith("-"):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-v", "-V"):
+                    inspect_only = True
+                idx += 1
+            if inspect_only:
+                return cur
+            cur = cur[idx:]
+            continue
+        if exe in ("time", "nohup"):
+            idx = 1
+            vflags = frozenset({"-f", "--format", "-o", "--output"}) if exe == "time" else frozenset()
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, vflags)
+            cur = cur[idx:]
+            continue
+        if exe == "nice":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-n", "--adjustment"}))
+            cur = cur[idx:]
+            continue
+        if exe == "timeout":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-k", "--kill-after", "-s", "--signal"}))
+            if idx < len(cur):
+                idx += 1
+            cur = cur[idx:]
+            continue
+        if exe == "stdbuf":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}))
+            cur = cur[idx:]
+            continue
+        if exe == "exec":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-a"}))
+            cur = cur[idx:]
+            continue
+        if exe in ("python", "python3", "py") or re.fullmatch(r"python3(?:\.\d+)?", exe):
+            idx = 1
+            stripped_m = False
+            while idx < len(cur) and cur[idx].startswith("-"):
+                tok = cur[idx]
+                if tok == "-m" and idx + 1 < len(cur):
+                    cur = cur[idx + 1:]
+                    stripped_m = True
+                    break
+                if tok in ("-c", "--"):
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-X", "-W"}))
+            if stripped_m:
+                continue
+            break
+        if exe == "uv":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"--project", "--directory", "-C", "--python", "-p", "--config-file", "--cache-dir"}))
+            if idx < len(cur) and cur[idx] == "run":
+                idx += 1
+                while idx < len(cur) and cur[idx].startswith("-"):
+                    if cur[idx] == "--":
+                        idx += 1
+                        break
+                    idx = _skip_flag_value(cur, idx, frozenset({"--project", "--directory", "-C", "--with", "--with-editable", "--python", "-p", "--extra", "--group"}))
+                cur = cur[idx:]
+                continue
+            break
+        if exe in ("poetry", "pipenv"):
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-C", "--directory"}))
+            if idx < len(cur) and cur[idx] == "run":
+                idx += 1
+                if idx < len(cur) and cur[idx] == "--":
+                    idx += 1
+                cur = cur[idx:]
+                continue
+            break
+        if exe in ("npx", "bunx"):
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-p", "--package"}))
+            cur = cur[idx:]
+            continue
+        if exe == "pnpm":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"-C", "--dir", "--filter", "-F"}))
+            if idx < len(cur) and cur[idx] in ("dlx", "exec"):
+                idx += 1
+                while idx < len(cur) and cur[idx].startswith("-"):
+                    if cur[idx] == "--":
+                        idx += 1
+                        break
+                    idx = _skip_flag_value(cur, idx, frozenset({"--package"}))
+                cur = cur[idx:]
+                continue
+            break
+        if exe == "yarn":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] == "--":
+                    idx += 1
+                    break
+                idx = _skip_flag_value(cur, idx, frozenset({"--cwd"}))
+            if idx < len(cur) and cur[idx] == "dlx":
+                idx += 1
+                while idx < len(cur) and cur[idx].startswith("-"):
+                    if cur[idx] == "--":
+                        idx += 1
+                        break
+                    idx = _skip_flag_value(cur, idx, frozenset({"-p", "--package"}))
+                cur = cur[idx:]
+                continue
+            break
+        break
+    return cur
+
+
+def _extract_subshell_inner(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    exe = executable_name(tokens[0])
+    if exe not in _SUBSHELLS:
+        return None
+    is_ps = exe in ("pwsh", "powershell")
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        if is_ps:
+            if low in ("-c", "-command", "--command"):
+                if idx + 1 < len(tokens):
+                    return " ".join(tokens[idx + 1:])
+                return None
+            if low.startswith("-command:"):
+                return tok.partition(":")[2]
+            if low in ("-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nol"):
+                idx += 1
+                continue
+            if low in ("-executionpolicy", "-ep") and idx + 1 < len(tokens):
+                idx += 2
+                continue
+            return None
+        if tok == "--":
+            return None
+        if tok == "--command" or re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tok):
+            return tokens[idx + 1] if idx + 1 < len(tokens) else None
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def parse_shell_segments(command_line: str, _depth: int = 0) -> tuple[list[list[str]], bool, bool]:
+    """Split a cooperative shell command into unwrapped segments, propagating compound and parse-error flags."""
+    if not isinstance(command_line, str) or not command_line.strip():
+        return [], False, False
+    lexer = shlex.shlex(command_line.replace("\n", " ; "), posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    raw_segments: list[list[str]] = [[]]
+    had_operator = False
+    try:
+        for item in lexer:
+            if item and not item.strip(";&|"):
+                had_operator = True
+                raw_segments.append([])
+            else:
+                raw_segments[-1].append(item)
+    except ValueError:
+        return [], True, True
+    non_empty = [seg for seg in raw_segments if seg]
+    compound = len(non_empty) > 1 or had_operator
+    unwrapped: list[list[str]] = []
+    parse_error = False
+    for seg in non_empty:
+        stripped = strip_shell_wrappers(seg)
+        if not stripped:
+            continue
+        inner = _extract_subshell_inner(stripped) if _depth < 3 else None
+        if inner is not None:
+            sub_segs, sub_compound, sub_err = parse_shell_segments(inner, _depth + 1)
+            compound = compound or sub_compound or len(sub_segs) > 1
+            parse_error = parse_error or sub_err
+            unwrapped.extend(sub_segs)
+        else:
+            unwrapped.append(stripped)
+    return unwrapped, compound, parse_error
+
+
+def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]]:
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        if tokens[idx] == "--":
+            idx += 1
+            break
+        idx = _skip_flag_value(tokens, idx, _GIT_VALUE_FLAGS)
+    if idx >= len(tokens):
+        return "", []
+    return tokens[idx].lower(), tokens[idx + 1:]
+
+
+def is_readonly_shell_command(command_line: str) -> bool:
+    if not isinstance(command_line, str) or not command_line.strip() or has_unquoted_redirection(command_line):
+        return False
+    segments, compound, parse_error = parse_shell_segments(command_line)
+    if parse_error or compound or len(segments) != 1 or not segments[0]:
+        return False
+    tokens = segments[0]
+    if any(tok == "--in-place" or tok.startswith("--in-place=") for tok in tokens[1:]):
+        return False
+    exe = executable_name(tokens[0])
+    if exe == "git":
+        sub, rest = _git_subcommand(tokens)
+        if sub not in _READONLY_GIT_SUBCOMMANDS:
+            return False
+        return not any(tok == "--output" or tok.startswith("--output=") for tok in rest)
+    if exe not in _READONLY_SHELL_COMMANDS:
+        return False
+    if exe == "find" and any(tok in _FIND_MUTATING_FLAGS for tok in tokens[1:]):
+        return False
+    if exe == "fd" and any(tok in _FD_MUTATING_FLAGS for tok in tokens[1:]):
+        return False
+    return True
+
+
+def _parse_int_code(value: Any) -> int | None:
+    if type(value) is int and -(2**31) <= value < 2**32:
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,9}", value.strip()):
+        return int(value.strip())
+    return None
+
+
+def is_benign_exit(data: dict[str, Any], *, tool_name: str = "", command: str = "") -> bool:
+    """True only for known single-command no-match/diff exit 1 with zero error or check-failure signals."""
+    if not isinstance(data, dict) or not isinstance(command, str) or not command.strip():
+        return False
+    if has_unquoted_redirection(command):
+        return False
+    codes = [_parse_int_code(data[k]) for k in ("exit_code", "returncode") if k in data]
+    if not codes or any(c != 1 for c in codes):
+        return False
+    if data.get("error") or data.get("success") is False or data.get("ok") is False:
+        return False
+    if any(str(data.get(k, "")).strip().lower() in ("failed", "failure", "error", "cancelled", "timeout")
+           for k in ("status", "state", "conclusion")):
+        return False
+    ve = data.get("verification_evidence")
+    if isinstance(ve, dict) and str(ve.get("status") or "").strip().lower() == "failed":
+        return False
+    if any(negative_check(data.get(k)) for k in CHECK_FIELDS):
+        return False
+    for key in ("stderr", "output", "stdout", "log", "logs", "message"):
+        val = data.get(key)
+        if not val:
+            continue
+        if isinstance(val, dict):
+            if any(negative_check(val.get(k)) for k in CHECK_FIELDS) or val.get("error") or val.get("success") is False:
+                return False
+        text = _canonical_content_text(val)
+        if _TOOL_ERROR_SIGNAL_RE.search(text) or _BENIGN_CONFLICT_RE.search(text):
+            return False
+    segments, compound, parse_error = parse_shell_segments(command)
+    if parse_error or compound or len(segments) != 1 or not segments[0]:
+        return False
+    tokens = segments[0]
+    exe = executable_name(tokens[0])
+    if exe in _BENIGN_EXIT_COMMANDS:
+        return True
+    if exe == "git":
+        sub, rest = _git_subcommand(tokens)
+        return sub in _BENIGN_GIT_SUBCOMMANDS and not any(tok == "--output" or tok.startswith("--output=") for tok in rest)
+    return False
+
+
+def negative_check(value: Any) -> bool:
+    return value is False or (isinstance(value, str) and value.strip().lower() in ("false", "failed", "failure", "error"))
+
+
+def pending_result(result: dict[str, Any]) -> bool:
+    return any(str(result.get(key, "")).strip().lower() in PENDING for key in ("status", "state", "conclusion"))
+
+
+def tool_failure(segment: str, depth: int = 0, *, tool_name: str = "", command: str = "") -> bool:
+    text = segment.strip()
+    if text.startswith("{"):
+        # Hermes wraps a structured tool result in a trailing bracket when folding it into an assistant message.
+        try:
+            result, end = json.JSONDecoder().raw_decode(text)
+        except (ValueError, RecursionError):
+            result, end = None, 0
+        if isinstance(result, dict) and text[end:].strip() in ("", "]"):
+            if depth == 0 and is_benign_exit(result, tool_name=tool_name, command=command):
+                return False
+            if result.get("error") or result.get("success") is False or result.get("ok") is False:
+                return True
+            if str(result.get("status", "")).strip().lower() in ("failed", "failure", "error"):
+                return True
+            if not pending_result(result) and any(negative_check(result.get(key)) for key in CHECK_FIELDS):
+                return True
+            for key in ("exit_code", "returncode"):
+                value = result.get(key)
+                if type(value) is int and value != 0:
+                    return True
+                if isinstance(value, str) and re.fullmatch(r"[+-]?0*[1-9][0-9]*", value.strip()):
+                    return True
+            if depth >= 8:
+                return False
+            return any(tool_failure(_canonical_content_text(result[key]), depth + 1)
+                       for key in ("output", "stdout", "stderr", "log", "logs") if result.get(key))
+    return bool(_TOOL_ERROR_SIGNAL_RE.search(text))
+
+
+def _extract_call_commands(messages: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    commands: dict[str, tuple[str, str]] = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            fn_val = call.get("function")
+            func: dict[str, Any] = fn_val if isinstance(fn_val, dict) else call
+            name = str(func.get("name") or call.get("name") or "")
+            raw_args = func.get("arguments") if "arguments" in func else call.get("args", call.get("input"))
+            parsed: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed = raw_args
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except (ValueError, RecursionError):
+                    pass
+            cmd = str(parsed.get("command") or parsed.get("cmd") or "")
+            commands[call_id] = (name, cmd)
+    return commands
+
+
+def _tool_errors(messages: list[dict[str, Any]]) -> tuple[tuple[int, bytes], ...]:
+    call_cmds = _extract_call_commands(messages)
+    marker = "[tool result:"
+    call_marker = "\n[called tool:"
+    items: list[tuple[str, str, str]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        text = _canonical_content_text(msg.get("content"))
+        if role == "tool" and text:
+            call_id = msg.get("tool_call_id")
+            tname, cmd = call_cmds.get(call_id, (str(msg.get("name") or ""), "")) if isinstance(call_id, str) else (str(msg.get("name") or ""), "")
+            items.append((text, tname, cmd))
+            continue
+        pos = 0
+        while True:
+            idx = text.find(marker, pos)
+            if idx < 0:
+                break
+            body_start = idx + len(marker)
+            next_tool = text.find(marker, body_start)
+            next_call = text.find(call_marker, body_start)
+            stops = [s for s in (next_tool, next_call) if s >= 0]
+            end = min(stops) if stops else len(text)
+            items.append((text[body_start:end], "", ""))
+            pos = end
+    return tuple(
+        (index, hashlib.sha256(segment.strip().encode("utf-8", "replace")).digest())
+        for index, (segment, tname, cmd) in enumerate(items)
+        if tool_failure(segment, tool_name=tname, command=cmd)
+    )
+
+
+def has_tool_error_signal(messages: list[dict[str, Any]]) -> bool:
+    return bool(_tool_errors(messages))
+
+
+_ToolState = dict[int, tuple[str, tuple[tuple[int, bytes], ...]]]
+source_errors: ContextVar[tuple[tuple[int, bytes], ...] | None] = ContextVar("source_errors", default=None)
+
+
+def current_tool_errors(messages: list[dict[str, Any]]) -> tuple[tuple[int, bytes], ...]:
+    last_user = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"), -1)
+    return _tool_errors(messages[last_user + 1:])
 
 
 class _AdaptiveState:
     __slots__ = (
         "full_sig",
-        "last_msg_chars",
-        "last_msg_hash",
         "last_refresh_ts",
         "last_seen_full_sig",
         "last_seen_slots_sig",
         "msg_count",
         "slots_sig",
         "steps_since_refresh",
+        "tools",
         "total_chars",
         "turn_sig",
     )
@@ -255,8 +774,7 @@ class _AdaptiveState:
         slots_sig: tuple[str, ...],
         msg_count: int,
         total_chars: int,
-        last_msg_chars: int,
-        last_msg_hash: str,
+        tools: _ToolState,
         last_refresh_ts: float,
         steps_since_refresh: int = 0,
     ) -> None:
@@ -267,8 +785,7 @@ class _AdaptiveState:
         self.last_seen_slots_sig = slots_sig
         self.msg_count = msg_count
         self.total_chars = total_chars
-        self.last_msg_chars = last_msg_chars
-        self.last_msg_hash = last_msg_hash
+        self.tools = tools
         self.last_refresh_ts = last_refresh_ts
         self.steps_since_refresh = steps_since_refresh
 
@@ -331,16 +848,34 @@ class AdaptiveFanoutTracker:
         turn_sig = full_sig if turn_end == len(signatures) else _hash_signatures(sigs[:turn_end])
         msg_count = len(body_msgs)
         total_chars = sum(length for _h, length in sigs)
-        last_msg_hash = sigs[-1][0] if sigs else ""
-        last_msg_chars = sigs[-1][1] if sigs else 0
+        # A folded tool block may be replaced, not just extended. Keep fingerprints, never raw results.
+        with self._lock:
+            prior = self._states.get(facade_id)
+            previous_tools = prior.tools if prior and prior.turn_sig == turn_sig else {}
+        tools: _ToolState = {}
+        original = source_errors.get()
+        if original is not None:
+            # The preview can be identical for different errors in the omitted middle.
+            if original:
+                full_sig = hashlib.sha256((full_sig + repr(original)).encode("ascii")).hexdigest()
+            tools[0] = full_sig, original
+        else:
+            for index in range(turn_end, len(sigs)):
+                digest = sigs[index][0]
+                previous_digest, prior_errors = previous_tools.get(index, ("", ()))
+                errors = prior_errors if digest == previous_digest else _tool_errors([body_msgs[index]])
+                tools[index] = digest, errors
+        new_error = any(
+            errors and set(errors).difference(previous_tools.get(index, ("", ()))[1])
+            for index, (_, errors) in tools.items()
+        )
         snapshot: dict[str, Any] = {
             "turn_sig": turn_sig,
             "full_sig": full_sig,
             "slots_sig": tuple(slots_sig),
             "msg_count": msg_count,
             "total_chars": total_chars,
-            "last_msg_chars": last_msg_chars,
-            "last_msg_hash": last_msg_hash,
+            "tools": tools,
             "ts": ts,
         }
 
@@ -362,19 +897,7 @@ class AdaptiveFanoutTracker:
             if msg_count < prev.msg_count:
                 return "refresh", "context_shrunk", snapshot
 
-            delta_msgs: list[dict[str, Any]] = []
-            if prev.msg_count > 0 and msg_count >= prev.msg_count:
-                anchor_msg = body_msgs[prev.msg_count - 1]
-                if isinstance(anchor_msg, dict):
-                    tail_text = _canonical_content_text(anchor_msg.get("content"))
-                    cur_hash, cur_chars = sigs[prev.msg_count - 1]
-                    if cur_chars > prev.last_msg_chars:
-                        delta_msgs.append({"role": anchor_msg.get("role"), "content": tail_text[prev.last_msg_chars :]})
-                    elif cur_hash != prev.last_msg_hash:
-                        delta_msgs.append(anchor_msg)
-            if msg_count > prev.msg_count:
-                delta_msgs.extend(m for m in body_msgs[prev.msg_count :] if isinstance(m, dict))
-            if delta_msgs and has_tool_error_signal(delta_msgs):
+            if new_error:
                 return "refresh", "tool_error", snapshot
 
             if total_chars - prev.total_chars >= max(1000, int(delta_chars_threshold)):
@@ -398,8 +921,7 @@ class AdaptiveFanoutTracker:
             slots_sig=tuple(snapshot["slots_sig"]),
             msg_count=int(snapshot["msg_count"]),
             total_chars=int(snapshot["total_chars"]),
-            last_msg_chars=int(snapshot["last_msg_chars"]),
-            last_msg_hash=str(snapshot.get("last_msg_hash") or ""),
+            tools=snapshot["tools"],
             last_refresh_ts=float(snapshot["ts"]),
             steps_since_refresh=0,
         )
@@ -550,7 +1072,7 @@ class StickyFallbackTracker:
     def __init__(self, max_entries: int = 64) -> None:
         self._max_entries = max(8, int(max_entries))
         self._lock = threading.Lock()
-        self._pins: OrderedDict[tuple[str, str], tuple[dict[str, Any], float]] = OrderedDict()
+        self._pins: OrderedDict[tuple[str, ...], tuple[dict[str, Any], float, tuple[Any, ...]]] = OrderedDict()
 
     def clear(self) -> None:
         with self._lock:
@@ -558,10 +1080,11 @@ class StickyFallbackTracker:
 
     def pin(
         self,
-        primary_id: tuple[str, str],
+        primary_id: tuple[str, ...],
         backup_slot: dict[str, Any],
         *,
         ttl_s: float,
+        policy: tuple[Any, ...] = (),
         now: float | None = None,
     ) -> None:
         if ttl_s <= 0:
@@ -570,31 +1093,37 @@ class StickyFallbackTracker:
         expiry = ts + float(ttl_s)
         with self._lock:
             self._pins.pop(primary_id, None)
-            self._pins[primary_id] = (dict(backup_slot), expiry)
+            self._pins[primary_id] = (dict(backup_slot), expiry, policy)
             while len(self._pins) > self._max_entries:
                 self._pins.popitem(last=False)
 
-    def get(self, primary_id: tuple[str, str], *, now: float | None = None) -> dict[str, Any] | None:
+    def get(self, primary_id: tuple[str, ...], *, policy: tuple[Any, ...] = (), now: float | None = None) -> dict[str, Any] | None:
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             entry = self._pins.get(primary_id)
             if entry is None:
                 return None
-            slot, expiry = entry
-            if ts >= expiry:
+            slot, expiry, saved_policy = entry
+            if ts >= expiry or policy != saved_policy:
                 self._pins.pop(primary_id, None)
                 return None
             self._pins.move_to_end(primary_id)
             return dict(slot)
 
-    def invalidate(self, primary_id: tuple[str, str]) -> None:
+    def invalidate(self, primary_id: tuple[str, ...]) -> None:
         with self._lock:
             self._pins.pop(primary_id, None)
+
+    def clear_scope(self, scope: tuple[str, str]) -> None:
+        with self._lock:
+            for key in list(self._pins):
+                if key[:2] == scope:
+                    del self._pins[key]
 
     def active_count(self, *, now: float | None = None) -> int:
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
-            expired = [k for k, (_slot, expiry) in self._pins.items() if ts >= expiry]
+            expired = [k for k, (_, expiry, _) in self._pins.items() if ts >= expiry]
             for k in expired:
                 self._pins.pop(k, None)
             return len(self._pins)

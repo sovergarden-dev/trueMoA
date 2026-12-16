@@ -5,14 +5,19 @@ version: 1.8.1
 author: Syrin
 homepage: https://syrin.online
 description: >
-  Strict reliability and smart prefix-cache optimization for Mixture of Agents (MoA):
-  retries failed advisors, switches backups with warm-cache stickiness, preserves prefix
-  cache across long turns, optionally skips redundant mechanical tool-loop calls, and
-  blocks empty answers or solo fallback. Configure in Settings > Plugins > True MoA or `/true-moa`.
+  Strict fail-closed reliability, smart prefix-cache optimization, and opt-in Strategic Advisor
+  for Mixture of Agents (MoA): retries failed advisors, switches warm-pinned backups, preserves
+  prefix cache across long turns, blocks empty answers or solo fallback, and lets a worker consult
+  advisors on demand with optional release checkpoints. Configure in Settings > Plugins > True MoA
+  or `/true-moa`.
 requires_hermes: ">=0.23.0"
-provides_tools: []
+provides_tools:
+  - true_moa_consult
 provides_hooks:
   - transform_api_error_classification
+  - pre_tool_call
+  - post_tool_call
+  - on_session_end
 provides_commands:
   - true-moa
 emits:
@@ -30,7 +35,38 @@ config_schema:
     type: boolean
     default: true
     label: "Strict MoA Protection"
-    description: "Require advisor models to succeed before answering. Failed advisors are retried automatically, broken responses are never cached, and the turn stops safely instead of letting the main model answer alone."
+    description: "Require working advisors in Classic MoA and enforce selected checkpoints in Strategic Advisor."
+  advisor_mode:
+    type: string
+    default: classic
+    choices: [classic, strategic]
+    label: "Advisor mode"
+    description: "Classic MoA follows the preset cadence. Strategic Advisor lets the worker consult advisors on demand and review decisions, contradictions, and repeated failures (requires in-process Hermes integration)."
+  advisor_budget:
+    type: number
+    default: 4
+    label: "Advisor calls per turn"
+    description: "Maximum advisor calls per turn (0-32), including retries and backups. Zero disables consultations and blocks enabled release checkpoints."
+  simulate_advisor:
+    type: boolean
+    default: false
+    label: "Simulate advisor calls"
+    description: "Estimate advisor input without contacting advisors. The worker still runs. Simulation cannot approve enabled release checkpoints."
+  review_decisions:
+    type: boolean
+    default: true
+    label: "Review decisions and repeated failures"
+    description: "Consult advisors on design choices, contradictions, irreversible database migrations, and repeated tool failures."
+  review_before_release:
+    type: boolean
+    default: false
+    label: "Require pre-release review"
+    description: "Opt-in. Structured release tools require an immutable target, verified tests/CI, and APPROVE. Recognized shell release commands run pre-release checks and request per-command human approval (cooperative guardrail, not a shell sandbox)."
+  review_after_release:
+    type: boolean
+    default: false
+    label: "Independent post-release review"
+    description: "Opt-in. Review confirmed structured release receipts in a fresh context after completion. Plain-text or compound shell outputs settle as UNCONFIRMED rather than verified."
   block_aggregator_fallback:
     type: boolean
     default: true
@@ -80,7 +116,7 @@ config_schema:
     type: number
     default: 0
     label: "Advisor Cooldown (seconds)"
-    description: "Pause an advisor after repeated failures until the next probe (0–3600 seconds, 0 disables cooldown)."
+    description: "Pause an advisor after repeated failures until the next probe (0-3600 seconds, 0 disables cooldown)."
   enable_secondary_fallback:
     type: boolean
     default: false
@@ -90,7 +126,7 @@ config_schema:
     type: string
     default: ""
     label: "Backup Advisor Model(s)"
-    description: "Backup model in `provider:model` format, or a comma-separated failover chain (`p1:m1, p2:m2`). Must differ from the main aggregator model."
+    description: "Backup model in `provider:model` format, or a comma-separated failover chain (`p1:m1, p2:m2`). Must differ from the aggregator and active advisors."
   fallback_trigger_attempts:
     type: number
     default: 2
