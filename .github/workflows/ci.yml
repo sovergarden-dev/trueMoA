@@ -51,8 +51,8 @@ jobs:
         hermes:
           - version: '0.23.2'
             ref: ae2a81ccc00e9b7c06301523e5bb09608397149c
-          - version: '1.0.2'
-            ref: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
+          - version: '1.0.3'
+            ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,7 +90,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
+          ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
           persist-credentials: false
       - name: Install Electron libraries
         run: |
@@ -119,4 +119,5 @@ jobs:
           HERMES_TEST_PYTHON: ${{ steps.pm.outputs.python-path }}
         run: |
           "$HERMES_TEST_PYTHON" tests/soak.py
+          "$HERMES_TEST_PYTHON" tests/soak.py --strategic
           xvfb-run -a --server-args="-screen 0 1280x1024x24" "$HERMES_TEST_PYTHON" tests/desktop_acceptance.py
