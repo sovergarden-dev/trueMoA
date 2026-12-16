@@ -118,6 +118,14 @@ hermes true-moa status
 
 Edit True MoA settings in **Settings → Plugins → True MoA**, with slash commands, or in `config.yaml`.
 
+### Opening the Full Desktop UI
+
+Hermes keeps the Desktop half of a unified plugin opt-in, so opening the lowercase **Settings → Plugins → true-moa** page shows Hermes's auto-generated English form with plain text inputs and no model picker.
+
+1. Enable the plugin with `hermes plugins enable true-moa`, then turn on True MoA's Desktop half in Hermes **Plugins**.
+2. Restart Hermes Gateway and Desktop.
+3. Open **Settings → Plugins → True MoA** in the global Settings (outside a pinned Agent Settings profile) to switch to Vietnamese (`vi`), choose backup models from the catalog with **Add model**, and review run history.
+
 | Setting | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | **`language`** | `string` | `"en"` | Display language across Settings UI, `/true-moa` chat commands, CLI output, health checks, and outage notices (`"en"` = English default, `"vi"` = Vietnamese). |

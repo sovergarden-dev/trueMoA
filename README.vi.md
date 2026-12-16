@@ -118,6 +118,14 @@ hermes true-moa status
 
 Bạn có thể chỉnh True MoA trong **Settings → Plugins → True MoA**, bằng lệnh trong chat hoặc trong tệp `config.yaml`.
 
+### Mở giao diện Desktop đầy đủ (Tiếng Việt & chọn model)
+
+Hermes mặc định để nửa Desktop của plugin gộp ở chế độ tùy chọn bật, nên trang chữ thường **Settings → Plugins → true-moa** chỉ là biểu mẫu tiếng Anh do Hermes tự sinh, với ô nhập chữ thuần và không có bộ chọn model.
+
+1. Bật plugin bằng `hermes plugins enable true-moa`, rồi bật nửa Desktop của True MoA trong mục **Plugins** của Hermes.
+2. Khởi động lại Hermes Gateway và Desktop.
+3. Mở **Settings → Plugins → True MoA** trong Settings chung (không phải Agent Settings ghim theo một hồ sơ) để đổi sang tiếng Việt (`vi`), chọn model dự phòng từ danh mục bằng **Thêm mô hình** và xem lịch sử hoạt động.
+
 | Tham số | Kiểu | Mặc định | Mô tả |
 | :--- | :---: | :---: | :--- |
 | **`language`** | `string` | `"en"` | Ngôn ngữ hiển thị trên trang Settings, lệnh `/true-moa`, CLI, chẩn đoán `doctor` và thông báo dừng an toàn (`"en"` = tiếng Anh mặc định, `"vi"` = tiếng Việt). |

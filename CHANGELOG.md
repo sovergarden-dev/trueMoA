@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Explain in `plugin.yaml` and both READMEs how to enable the Desktop half and open **Settings → Plugins → True MoA**, so users who land on Hermes's auto-generated `true-moa` form find the Vietnamese UI and the backup model catalog picker.
+- Run GitHub Actions on Hermes `1.0.3` instead of `1.0.2` for the integration and Desktop jobs, and add `tests/soak.py --strategic` beside the Classic soak.
+
+### Fixed
+
+- Fix the broken Architecture badge anchor in `README.md` (#2).
+
 ## [1.9.0] - 2026-12-16
 
 ### Added

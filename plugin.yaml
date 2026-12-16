@@ -30,7 +30,7 @@ config_schema:
       - en
       - vi
     label: "Display Language"
-    description: "Language used across True MoA settings, `/true-moa` chat commands, CLI output, health checks, and status notices (`en` = English, `vi` = Vietnamese)."
+    description: "Language for True MoA UI, `/true-moa`, CLI, and notices (`en` = English, `vi` = Vietnamese). If this screen stays English with plain text inputs, enable True MoA's Desktop half in Plugins and open Settings > Plugins > True MoA (outside pinned Agent Settings). (Tiếng Việt và danh sách chọn model nằm tại Settings > Plugins > True MoA sau khi bật nửa Desktop trong Plugins.)"
   enabled:
     type: boolean
     default: true
