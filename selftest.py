@@ -50,7 +50,7 @@ except ImportError:
 PLUGIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from true_moa import cli, doctor, gate, offline, optimize, report, slash, state
+from true_moa import cli, decisions, doctor, gate, offline, optimize, report, slash, state
 
 FAILURES: list[str] = []
 CHECKS: list[str] = []
@@ -186,6 +186,45 @@ def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[st
           rejected == 6 and restored["overrides"] == [] and restored["settings"] == common["settings"]
           and restored["doctor"]["ok"] and state.load()["preset_overrides"] == [])
     state.save({"max_elapsed_s": 0})
+    backup = "secondary_reference_model"
+    toggle = "enable_secondary_fallback"
+    for base_enabled, field in ((False, backup), (True, toggle)):
+        state.save({backup: "apo:spare" if base_enabled else "", toggle: base_enabled})
+        state.save_preset(name, {backup: "" if base_enabled else "apo:spare", toggle: not base_enabled, "cooldown_s": 17})
+        before = state.load()
+        rejected_restore = False
+        try:
+            api.apply_settings_patch({"inherit_fields": [field]}, preset=name)
+        except ValueError:
+            rejected_restore = True
+        check(f"Reject incomplete backup inheritance for {field}", rejected_restore and state.load() == before)
+        paired = api.apply_settings_patch({"inherit_fields": [backup, toggle]}, preset=name)
+        check(f"Restore the pair and keep cooldown with profile failover {base_enabled}",
+              paired["overrides"] == ["cooldown_s"] and paired["settings"][toggle] == base_enabled
+              and paired["settings"][backup] == before[backup])
+    for override, change in (({toggle: True}, {backup: "", toggle: False}), ({backup: ""}, {toggle: True})):
+        state.save({toggle: False, backup: "apo:spare"})
+        state.save_preset(name, override, reset=True)
+        before = state.load()
+        blocked = False
+        try:
+            api.api_patch_settings(api.SettingsPatchBody(**change))
+        except api.HTTPException as exc:
+            blocked = exc.status_code == 400 and name in exc.detail
+        check(f"Profile edits protect presets overriding {next(iter(override))}", blocked and state.load() == before)
+    state.save({toggle: False, backup: ""})
+    state.save_preset(name, {backup: ""}, reset=True)
+    before = state.load()
+    ok, reason = slash.configure_fallback(["apo:spare"])
+    check("The fallback command checks inherited settings", not ok and name in reason and state.load() == before)
+    state.save({backup: "apo:spare"})
+    state.save_preset(name, {toggle: True, backup: "apo:custom"}, reset=True)
+    api.apply_settings_patch({backup: "", toggle: False})
+    saved = state.for_preset(name)
+    check("Clearing profile backups preserves a preset with its own chain",
+          saved[toggle] and saved[backup] == "apo:custom" and state.load()[backup] == "")
+    state.save_preset(name, {}, reset=True)
+    state.save({backup: "", toggle: False})
 
     ref = preset["reference_models"][0]
     config = dict(state.DEFAULTS, ladder=[10], enable_secondary_fallback=True, fallback_trigger_attempts=2,
@@ -210,6 +249,321 @@ def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[st
         check("Doctor only permits shared aggregator roles when explicitly configured",
               warning["ready"] and any(c["id"] == "routing" and c["level"] == "warn" for c in warning["checks"])
               and not blocked["ready"] and not duplicate["ready"])
+
+
+def _check_strategic(moa: Any, assembly: Any, api: Any, name: str, preset: dict[str, Any]) -> None:
+    from true_moa import checkpoints, strategic
+
+    agent = SimpleNamespace(session_id="fixture-review", _current_turn_id="one", _interrupt_requested=False)
+    client = moa.MoAChatCompletions(name, agent=agent)
+    rows = [{"role": "user", "content": "Compare architecture options"}]
+    config = api.apply_settings_patch({"advisor_mode": "strategic", "advisor_budget": 3, "simulate_advisor": True}, preset=name)
+    check("Strategic settings inherit Classic and opt-in release defaults",
+          config["settings"]["advisor_mode"] == "strategic"
+          and state.load()["advisor_mode"] == "classic"
+          and config["settings"]["advisor_budget"] == 3
+          and config["settings"]["review_before_release"] is False
+          and config["settings"]["review_after_release"] is False)
+    event = {"session_id": agent.session_id, "turn_id": "one", "tool_name": "create_release",
+             "tool_call_id": "release", "args": {"target_commitish": "c" * 40, "tag_name": "mock"}}
+    proof = {"role": "tool", "name": "ci_check", "content": json.dumps({"commit": "c" * 40, "tests": "passed", "ci": "success"})}
+    with patch.object(moa, "_run_references_parallel", return_value=[]) as dispatched:
+        prepared = client.prepare(rows)
+        default_held = checkpoints.before(**event)
+        check("Strategic defaults skip release gating and omit release prompt sentences",
+              default_held is None and "Before release obtain" not in str(prepared.get("guidance"))
+              and "After release require" not in str(prepared.get("guidance")) and not dispatched.called)
+    api.apply_settings_patch({"review_before_release": True, "review_after_release": True}, preset=name)
+    with patch.object(moa, "_run_references_parallel", return_value=[]) as dispatched:
+        prepared = client.prepare(rows)
+        held = checkpoints.before(**event)
+        check("Strategic simulation cannot approve release or contact advisors",
+              "SIMULATED" in str(prepared.get("guidance")) and (held or {}).get("action") == "block" and not dispatched.called)
+    api.apply_settings_patch({"simulate_advisor": False}, preset=name)
+    label = moa._slot_label(preset["reference_models"][0])
+    for verdict in ("REVISE", "BLOCK", "NEED_EVIDENCE", "ESCALATE", "APPROVE"):
+        agent._current_turn_id = event["turn_id"] = verdict
+        data = json.dumps({"verdict": verdict, "impact": "scope", "evidence": "unit test", "action": "compare"})
+        with patch.object(moa, "_run_references_parallel", return_value=[(label, data, None)]) as refs:
+            client.prepare([{"role": "user", "content": "Check the build"}, dict(proof, tool_call_id=f"check-{verdict}")])
+            held = checkpoints.before(**event)
+            allowed = held is None if verdict == "APPROVE" else (held or {}).get("action") == "block" and verdict in held["message"]
+            check(f"Strategic release decision {verdict}", allowed and refs.call_count == 1)
+            if verdict == "APPROVE":
+                receipt = {"published": True, "release_id": "fixture", "tag_name": "mock", "commit": "c" * 40}
+                checkpoints.after(**event, result=receipt, status="ok")
+                check("Strategic fresh review uses the published result", refs.call_count == 2 and "release_id" in str(refs.call_args))
+    agent._current_turn_id = event["turn_id"] = "evidence"
+    question = {"role": "user", "content": "Check the build"}
+    proof = dict(proof, tool_call_id="initial")
+    with patch.object(moa, "_run_references_parallel", return_value=[(label, data, None)]) as refs:
+        for evidence in ([], [proof, {"role": "tool", "content": "1 failed"}],
+                         [{"role": "tool", "content": proof["content"].replace("c" * 40, "b" * 40)}]):
+            client.prepare([question, *evidence])
+            check("Missing, failed or unrelated checks stop release", "NEED_EVIDENCE" in str(checkpoints.before(**event)) and not refs.called)
+        client.prepare([question, proof])
+        check("Trimming a failure cannot reinstate earlier evidence", "NEED_EVIDENCE" in str(checkpoints.before(**event)) and not refs.called)
+        proof = dict(proof, tool_call_id="recheck")
+        client.prepare([question, proof])
+        shell = dict(event, tool_name="terminal")
+        for command in ("gh release create --help", "npm publish --dry-run", "gh release create x --draft", "echo 'gh release create demo'"):
+            check(f"Preview or inert text skips review ({command})", checkpoints.before(**dict(shell, args={"command": command})) is None and not refs.called)
+        actual = dict(shell, args={"command": "gh -R example/repo release create mock --target " + "c" * 40})
+        shell_reply = checkpoints.before(**actual)
+        check("Repository flag still requires review and per-call shell approval",
+              isinstance(shell_reply, dict) and shell_reply.get("action") == "approve"
+              and str(shell_reply.get("rule_key", "")).startswith("true_moa_shell_release:")
+              and refs.call_count == 1)
+        checkpoints.after(**actual, status="ok", result={"exit_code": 0, "output": "nothing published"})
+        post_guidance = str(client.prepare([question, proof])["guidance"])
+        check("Exit zero alone cannot confirm a release",
+              "UNCONFIRMED" in post_guidance and "SHELL_UNVERIFIED" in post_guidance and refs.call_count == 1)
+    agent._current_turn_id = "one-shot"
+    with patch.object(moa, "_run_references_parallel", return_value=[(label, data, None)]) as refs:
+        assembly._append_moa_context(agent, rows, preset, rows[0]["content"])
+        check("Strategic one-shot delivers the review once", refs.call_count == 1 and "APPROVE" in rows[0]["content"])
+    api.apply_settings_patch({"advisor_budget": 4}, preset=name)
+    agent._current_turn_id = "manual"
+    client.prepare([question])
+    decline = data.replace("APPROVE", "REVISE")
+    with patch.object(moa, "_run_references_parallel", side_effect=[[(label, vote, None)] for vote in (decline, data, data, decline)]) as refs:
+        for target, result, resolved in (("a", "failed", False), ("b", "passed", False), ("a", "passed", True)):
+            args = {"question": "Proceed?", "issue_id": "build", "evidence": json.dumps({"commit": target * 40, "ci": result})}
+            answer = json.loads(checkpoints.consult(args, session_id=agent.session_id, turn_id="manual"))
+            check(f"Manual review of {target} with {result} checks resolves only its own issue",
+                  answer["verdict"] == ("REVISE" if result == "failed" else "APPROVE")
+                  and report.summary()["strategic"]["recent"][0]["resolved"] is resolved)
+        checkpoints.consult(args, session_id=agent.session_id, turn_id="manual")
+        check("Manual approval replay reuses the verdict", refs.call_count == 3)
+        args["evidence"] = json.dumps({"commit": "a" * 40, "ci": "failed"})
+        for _ in range(2):
+            answer = json.loads(checkpoints.consult(args, session_id=agent.session_id, turn_id="manual"))
+            check("Recurring manual objection remains open", answer["verdict"] == "REVISE" and refs.call_count == 4)
+        agent._current_turn_id = "after-recurrence"
+        guidance = client.prepare([question])["guidance"]
+        objections = json.loads(guidance.split("\n")[-1])["open_objections"]
+        check("The next turn receives the recurring objection once", [item["verdict"] for item in objections] == ["REVISE"]
+              and report.summary()["strategic"]["recent"][0]["opened_count"] == 1)
+    strategic.close(agent.session_id)
+    agent.session_id = "fixture-accounting"
+    agent._current_turn_id = "cancelled"
+    client.consume_reference_usage()
+    start = report.summary()["reference_telemetry"]
+    account = moa._RefAccounting(moa.CanonicalUsage(input_tokens=45, output_tokens=3), cost_usd=0.02, cost_status="actual")
+    with patch.object(moa, "_run_references_parallel", return_value=[(label, "[skipped: interrupted by user]", None)]) as refs:
+        cancelled = client.prepare([{"role": "user", "content": "Compare architecture options"}])
+        check("Interrupted review leaves missing token usage unknown",
+              cancelled.get("_true_moa_interrupted") and report.summary()["strategic"]["recent"][0].get("task_input_tokens") is None)
+        late = refs.call_args.kwargs["late_accounting_sink"]
+        late(label, account)
+        late(label, account)
+    usage, cost = client.consume_reference_usage()
+    summary = report.summary()
+    total = summary["reference_telemetry"]
+    latest = summary["strategic"]["recent"][0]
+    check("A replayed late callback reaches Hermes, the turn and model totals exactly once",
+          (usage.input_tokens, usage.output_tokens, cost) == (45, 3, 0.02)
+          and (latest["task_input_tokens"], latest["task_output_tokens"], latest["task_cost_usd"]) == (45, 3, "0.02")
+          and total["calls"] - start["calls"] == 1 and total["total_input_tokens"] - start["total_input_tokens"] == 45)
+    strategic.close(agent.session_id)
+    api.apply_settings_patch({"advisor_budget": 16}, preset=name)
+    _check_resolution_history(moa, name, label)
+    api.apply_settings_patch({}, preset=name, reset=True)
+
+
+def _check_resolution_history(moa: Any, name: str, label: str) -> None:
+    from true_moa import checkpoints, strategic
+
+    agent = SimpleNamespace(session_id="resolution-history", _current_turn_id="publish", _interrupt_requested=False)
+    client = moa.MoAChatCompletions(name, agent=agent)
+    task = {"role": "user", "content": "Check the build"}
+    target = {"commit": "a" * 40, "tag": "fixture"}
+    operation = dict(session_id=agent.session_id, turn_id="publish", tool_call_id="publish", tool_name="create_release", args=target)
+
+    def row(call: str, **fields: Any) -> dict[str, str]:
+        return {"role": "tool", "name": "ci_check", "tool_call_id": call, "content": json.dumps(dict(target, **fields))}
+
+    def vote(verdict: str) -> list[tuple[str, str, None]]:
+        return [(label, json.dumps(dict(verdict=verdict, impact="delivery", evidence="fixture", action="verify")), None)]
+
+    with patch.object(moa, "_run_references_parallel", return_value=vote("APPROVE")) as refs:
+        client.prepare([task, row("tests", tests=True, ci=True)])
+        check("Resolution history starts with a reviewed target", checkpoints.before(**operation) is None)
+        checkpoints.after(**operation, status="ok", result=dict(target, published=True))
+        total = report.summary()["strategic"].get("resolved", 0)
+        for start, stop in ((0, 64), (64, 128), (128, 129)):
+            agent._current_turn_id = f"fail-{start}"
+            refs.return_value = vote("BLOCK")
+            failures = [row(f"bad-{i}", check_id=f"job{i}", error="AssertionError: job") for i in range(start, stop)]
+            check(f"New objections up to check {stop} reach the worker", "BLOCK" in client.prepare([task, *failures])["guidance"])
+            agent._current_turn_id = f"fix-{start}"
+            refs.return_value = vote("APPROVE")
+            repairs = [row(f"ok-{i}", check_id=f"job{i}", success=True) for i in range(start, stop)]
+            current = json.loads(client.prepare([task, *repairs])["guidance"].split("\n")[-1])
+            check(f"All {stop} resolutions survive history rollover",
+                  current["verdict"] == "APPROVE" and "open_objections" not in current
+                  and sum(len(item["checks"]) for item in current["assessments"]) == stop - start
+                  and report.summary()["strategic"]["resolved"] == total + stop)
+        checkpoints.after("ci_check", {}, session_id=agent.session_id, turn_id="fix-0", tool_call_id="ok-0", status="cancelled")
+        agent._current_turn_id = "after-cancellation"
+        status = json.loads(client.prepare([task])["guidance"].split("\n")[-1])
+        check("Cancellation restores only the affected check", [item["checks"] for item in status["open_objections"]] == [["job0"]])
+        final = client.prepare([task, row("new-0", check_id="job0", success=True)])
+        check("A fresh result closes that objection without reopening another",
+              "open_objections" not in final["guidance"] and report.summary()["strategic"]["resolved"] == total + 129)
+    strategic.close(agent.session_id)
+
+
+def _check_native_strategic_fail_closed(api_mod: Any, preset_name: str, preset: dict[str, Any]) -> None:
+    from true_moa import checkpoints
+
+    class _FakeReg:
+        def __init__(self, hooks: dict[str, list[Any]], name: str, cb: Any) -> None:
+            self._hooks, self._name, self._cb = hooks, name, cb
+
+        def unregister(self) -> None:
+            if self._cb in self._hooks.get(self._name, []):
+                self._hooks[self._name].remove(self._cb)
+
+    class _FakeManager:
+        def __init__(self, fail_on: str = "") -> None:
+            self.hooks: dict[str, list[Any]] = {}
+            self.fail_on = fail_on
+
+        def iter_hook_callbacks(self, name: str) -> list[Any]:
+            return list(self.hooks.get(name, ()))
+
+    class _FakeCtx:
+        def __init__(self, fail_on: str = "") -> None:
+            self._manager = _FakeManager(fail_on=fail_on)
+            self.tools: list[str] = []
+
+        def register_hook(self, name: str, cb: Any) -> Any:
+            if name == self._manager.fail_on:
+                raise RuntimeError(f"simulated hook failure: {name}")
+            self._manager.hooks.setdefault(name, []).append(cb)
+            return _FakeReg(self._manager.hooks, name, cb)
+
+        def register_tool(self, name: str, **_kw: Any) -> None:
+            self.tools.append(name)
+
+    orig_ctx = checkpoints._context
+    try:
+        bad_ctx = _FakeCtx(fail_on="pre_tool_call")
+        checkpoints.bind(bad_ctx)
+        bad_res = gate.activate_native_hooks(bad_ctx)
+        bad_status = gate.status(base_config=state.load(), selected_preset="")
+        bad_doc = doctor.run_structured(config=state.load(), selected="")
+        bad_snap = api_mod.build_dashboard_snapshot(preset="")
+        check("Native partial hook registration failure rolls back and agrees across status/doctor/api",
+              bad_res["installed"] is False and bad_res["ok"] is False
+              and "hook:pre_tool_call" in bad_res["missing"]
+              and bad_ctx._manager.iter_hook_callbacks("moa_fanout_verdict") == []
+              and bad_status["compat_ok"] is False and bad_doc["ok"] is False
+              and bad_snap["native_compatibility"]["compat_ok"] is False
+              and "hook:pre_tool_call" in bad_snap["native_compatibility"]["hooks_missing"],
+              f"res={bad_res['missing']}, doc_ok={bad_doc['ok']}")
+
+        good_ctx = _FakeCtx()
+        checkpoints.bind(good_ctx)
+        res1 = gate.activate_native_hooks(good_ctx)
+        res2 = gate.activate_native_hooks(good_ctx)
+        check("Native hook activation registers 4 required hooks idempotently without true_moa_consult",
+              res1["installed"] is True and res2["installed"] is True and good_ctx.tools == []
+              and all(len(good_ctx._manager.iter_hook_callbacks(h)) == 1
+                      for h in ("moa_fanout_verdict", "auxiliary_fallback_policy", "pre_tool_call", "on_session_end")),
+              str({k: len(v) for k, v in good_ctx._manager.hooks.items()}))
+
+        gate.deactivate_native_hooks()
+        state.save({**state.DEFAULTS, "enabled": True, "advisor_mode": "classic"})
+        state.save_preset(preset_name, {"advisor_mode": "strategic", "review_before_release": False, "review_after_release": False}, reset=True)
+        gate.activate_native_hooks(good_ctx)
+        base = state.load()
+        compat_all = gate.native_compatibility(base, selected_preset="")
+        status_all = gate.status(base_config=base, selected_preset="")
+        doc_all = doctor.run_structured(config=base, selected="")
+        snap_all = api_mod.build_dashboard_snapshot(preset="")
+        verdict_strat = gate.handle_moa_fanout_verdict(
+            preset_name=preset_name, preset_config=preset, active_slots=preset["reference_models"],
+            aggregator=preset["aggregator"], reference_outputs=[{"label": "a", "text": "ok"}],
+            session_id="s-nat", turn_id="t-nat",
+        )
+        rel_no_ckpt = checkpoints.before_native("create_release", {"commit": "a" * 40}, session_id="s-nat", turn_id="t-nat")
+        check("Native default Classic + Strategic override fails closed consistently and aborts verdict",
+              compat_all["compat_ok"] is False and compat_all["strategic_overrides"] == [preset_name]
+              and status_all["compat_ok"] is False and doc_all["ok"] is False
+              and snap_all["native_compatibility"]["compat_ok"] is False
+              and (verdict_strat or {}).get("action") == "abort"
+              and rel_no_ckpt is None,
+              f"compat={compat_all['compat_ok']}, doc={doc_all['ok']}, verdict={verdict_strat}")
+
+        gate.deactivate_native_hooks()
+        state.save({**state.DEFAULTS, "enabled": True, "advisor_mode": "strategic", "review_before_release": True})
+        state.save_preset(preset_name, {"advisor_mode": "classic"}, reset=True)
+        gate.activate_native_hooks(good_ctx)
+        base2 = state.load()
+        status_classic = gate.status(state.for_preset(preset_name, base2), base_config=base2, selected_preset=preset_name)
+        doc_classic = doctor.run_structured(config=base2, selected=preset_name)
+        snap_classic = api_mod.build_dashboard_snapshot(preset=preset_name)
+        status_def = gate.status(base2, base_config=base2, selected_preset="")
+        doc_def = doctor.run_structured(config=base2, selected="")
+        snap_def = api_mod.build_dashboard_snapshot(preset="")
+        unconfirmed_blk = checkpoints.before_native("create_release", {"commit": "a" * 40}, session_id="s-cls", turn_id="t-cls")
+        blank_accept = gate.handle_moa_fanout_verdict(
+            preset_name=preset_name, preset_config=preset, active_slots=preset["reference_models"],
+            aggregator=preset["aggregator"], reference_outputs=[{"label": "a", "text": "healthy advice"}],
+            session_id="", turn_id="t-blank",
+        )
+        blank_blk = checkpoints.before_native("create_release", {"commit": "a" * 40}, session_id="", turn_id="t-blank")
+        cls_accept = gate.handle_moa_fanout_verdict(
+            preset_name=preset_name, preset_config=preset, active_slots=preset["reference_models"],
+            aggregator=preset["aggregator"], reference_outputs=[{"label": "a", "text": "healthy advice"}],
+            session_id="s-cls", turn_id="t-cls",
+        )
+        cls_allowed = checkpoints.before_native("create_release", {"commit": "a" * 40}, session_id="s-cls", turn_id="t-cls")
+        checkpoints.close_native(session_id="s-cls", turn_id="t-cls")
+        after_close_blk = checkpoints.before_native("create_release", {"commit": "a" * 40}, session_id="s-cls", turn_id="t-cls")
+        check("Native default Strategic + Classic override grants confirmed Classic, denies blank session_id, revokes on close",
+              status_classic["compat_ok"] is True and doc_classic["ok"] is True and snap_classic["native_compatibility"]["compat_ok"] is True
+              and status_def["compat_ok"] is False and doc_def["ok"] is False and snap_def["native_compatibility"]["compat_ok"] is False
+              and (unconfirmed_blk or {}).get("action") == "block"
+              and (blank_accept or {}).get("action") == "accept" and (blank_blk or {}).get("action") == "block"
+              and (cls_accept or {}).get("action") == "accept" and cls_allowed is None
+              and (after_close_blk or {}).get("action") == "block",
+              f"cls_allowed={cls_allowed}, blank_blk={blank_blk}, after_close={after_close_blk}")
+
+        rejected_intro = 0
+        for action_fn in (
+            lambda: state.inherit_preset_fields(preset_name, ["advisor_mode"]),
+            lambda: state.save_preset(preset_name, {}, reset=True),
+            lambda: api_mod.apply_settings_patch({"inherit_fields": ["advisor_mode"]}, preset=preset_name),
+            lambda: api_mod.apply_settings_patch({}, preset=preset_name, reset=True),
+        ):
+            try:
+                action_fn()
+            except ValueError:
+                rejected_intro += 1
+        state.save({"language": "vi"})
+        remediated = api_mod.apply_settings_patch({"advisor_mode": "classic", "language": "en"})
+        rejected_post = 0
+        for action_fn in (
+            lambda: state.save({"advisor_mode": "strategic"}),
+            lambda: state.save_preset(preset_name, {"advisor_mode": "strategic"}),
+        ):
+            try:
+                action_fn()
+            except ValueError:
+                rejected_post += 1
+        check("Native prospective validation blocks Strategic introduction via inherit/reset/save yet allows Classic remediation",
+              rejected_intro == 4 and remediated["settings"]["advisor_mode"] == "classic"
+              and remediated["native_compatibility"]["compat_ok"] is True and rejected_post == 2,
+              f"rejected_intro={rejected_intro}, rejected_post={rejected_post}")
+    finally:
+        gate.deactivate_native_hooks()
+        checkpoints.bind(orig_ctx)
+        state.save({**state.DEFAULTS, "enabled": True})
+        state.save_preset(preset_name, {}, reset=True)
+        gate.install(force=True)
 
 
 def _check_provider_policies() -> None:
@@ -433,6 +787,7 @@ def _check_manifest(hermes_cfg: Any) -> None:
     manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
     schema = manifest.get("config_schema") or {}
     expected_fields = {
+        "advisor_mode", "advisor_budget", "simulate_advisor", "review_decisions", "review_before_release", "review_after_release",
         "preset_overrides",
         "language", "enabled", "block_aggregator_fallback", "max_wait_budget_s", "ladder", "max_elapsed_s", "cooldown_s",
         "sync_hermes_retries", "custom_retries", "enable_secondary_fallback",
@@ -541,11 +896,28 @@ def _exercise_outage(
     check("E2 next healthy turn clears stale outage state",
           isinstance(recovered, dict) and not recovered.get("_true_moa_outage"))
 
-    blocked = aux_client._try_main_agent_model_fallback("beat", task="moa_reference", reason="rate_limit")
-    check("F1 moa_reference fallback refused", blocked == (None, None, ""), repr(blocked))
-    passthrough = aux_client._try_main_agent_model_fallback("beat", task="titling", reason="rate_limit")
-    check("F2 unrelated auxiliary fallback untouched",
-          isinstance(passthrough, tuple) and len(passthrough) == 3)
+    before_blocked = report.summary()["counters"]["aggregator_fallback_blocked"]
+    passthrough_hits = {"n": 0}
+    orig_read_main_provider = aux_client._read_main_provider
+
+    def _spy_main_provider() -> Any:
+        passthrough_hits["n"] += 1
+        return orig_read_main_provider()
+
+    with patch.object(aux_client, "_read_main_provider", _spy_main_provider):
+        blocked = aux_client._try_main_agent_model_fallback("beat", task="moa_reference", reason="rate_limit")
+        after_f1_hits = passthrough_hits["n"]
+        after_f1_blocked = report.summary()["counters"]["aggregator_fallback_blocked"]
+        check("F1 moa_reference fallback refused",
+              blocked == (None, None, "") and after_f1_hits == 0 and after_f1_blocked == before_blocked + 1,
+              f"blocked={blocked!r}, hits={after_f1_hits}, delta={after_f1_blocked - before_blocked}")
+        passthrough = aux_client._try_main_agent_model_fallback("beat", task="titling", reason="rate_limit")
+        after_f2_hits = passthrough_hits["n"]
+        after_f2_blocked = report.summary()["counters"]["aggregator_fallback_blocked"]
+        check("F2 unrelated auxiliary fallback untouched",
+              isinstance(passthrough, tuple) and len(passthrough) == 3
+              and after_f2_hits == 1 and after_f2_blocked == after_f1_blocked,
+              f"passthrough={passthrough!r}, hits={after_f2_hits}, delta={after_f2_blocked - after_f1_blocked}")
 
     healthy = moa_loop.MoAChatCompletions(preset_name, reference_callback=None, agent=None)
     prepared = healthy.prepare(messages)
@@ -587,12 +959,16 @@ def _exercise_outage(
 
     calls["n"] = 0
     stock = moa_loop.MoAChatCompletions(preset_name, reference_callback=None, agent=None)
+    stock_prepared = None
     try:
-        stock.prepare(messages)
+        stock_prepared = stock.prepare(messages)
         stock_raised = False
     except gate.MoaReferenceOutage:
         stock_raised = True
-    check("H4 disarmed gate is fail-open again", not stock_raised or calls["n"] == 0)
+    stock_flag = stock_prepared.get("_true_moa_outage") if isinstance(stock_prepared, dict) else None
+    check("H4 disarmed gate is fail-open again",
+          not stock_raised and calls["n"] >= 1 and not stock_flag,
+          f"raised={stock_raised}, calls={calls['n']}, outage={stock_flag!r}")
     state.bind_context(None)
 
 
@@ -715,6 +1091,48 @@ def _check_backup_cascade(moa_loop: Any, preset_name: str, preset: dict[str, Any
           isinstance(chain_prep, dict) and not chain_prep.get("_true_moa_outage")
           and "second secondary rescued turn" in str(chain_prep.get("guidance", "")),
           str(chain_prep.get("guidance", ""))[:120] if isinstance(chain_prep, dict) else str(chain_prep))
+
+
+def _check_interrupted_retry(moa: Any, name: str, preset: dict[str, Any]) -> None:
+    from concurrent.futures import Future
+
+    state.save({"enabled": True, "custom_retries": 0, "ladder": [0], "enable_secondary_fallback": True,
+                "secondary_reference_model": "apo:delta", "fallback_trigger_attempts": 1})
+    slots = [{"provider": "apo", "model": model, "enabled": True} for model in ("alpha", "beta")]
+    client = moa.MoAChatCompletions(name)
+    pending: Future = Future()
+    assert pending.set_running_or_notify_cancel()
+    account = moa._RefAccounting(moa.CanonicalUsage(input_tokens=45, output_tokens=3), cost_usd=0.02, cost_status="actual")
+    batches = []
+
+    def dispatch(models, *args, **kwargs):
+        batches.append([slot["model"] for slot in models])
+        if len(batches) == 1:
+            return [(moa._slot_label(models[0]), "first vote", account), (moa._slot_label(models[1]), "[failed: HTTP 503]", None)]
+        results = [None]
+        moa._settle_interrupted({pending: 0}, results, models, kwargs["late_accounting_sink"])
+        return results
+
+    before = report.summary()
+    with patch.object(moa, "_run_references_parallel", dispatch):
+        try:
+            client._run_fanout(preset, [{"role": "user", "content": "Retry a single advisor"}], slots, preset["aggregator"], None, ("retry",))
+        except InterruptedError:
+            pending.set_result(("apo:delta", "late vote", account))
+        else:
+            raise AssertionError("Interrupted backup returned a usable response")
+    usage, cost = client.consume_reference_usage()
+    after = report.summary()
+    total, prior = (row["reference_telemetry"] for row in (after, before))
+    last = after["turns"][0]["calls"][-1]
+    check("Classic late usage reaches Hermes and the profile once per dispatched call",
+          (usage.input_tokens, usage.output_tokens, cost) == (90, 6, 0.04)
+          and total["calls"] - prior["calls"] == 3 and total["total_input_tokens"] - prior["total_input_tokens"] == 90
+          and total["priced_calls"] - prior["priced_calls"] == 2)
+    check("An interrupted backup keeps the original slot and attempt",
+          batches == [["alpha", "beta"], ["delta"]] and (last["slot_index"], last["attempt"], last["outcome"]) == (1, 2, "late")
+          and last["backup"] and total["backup_calls"] - prior["backup_calls"] == 1
+          and after["counters"]["reference_retry"] - before["counters"]["reference_retry"] == 1)
 
 
 def _check_selective_retry(moa_loop: Any, preset_name: str, preset: dict[str, Any]) -> None:
@@ -1563,10 +1981,11 @@ def _check_sticky_and_empty(moa_loop: Any, preset_name: str, preset: dict[str, A
             reference_outputs=[{"label": "apo:v-emp", "text": "(empty response)", "failed": False}],
             attempt=1,
         )
+        warm = {"provider": "apo", "model": "v-warm", "enabled": True}
+        primary = decisions._slot_identity({"provider": "apo", "model": "v-prim"})
         optimize.STICKY_FALLBACK_TRACKER.pin(
-            ("apo", "v-prim"),
-            {"provider": "apo", "model": "v-warm", "enabled": True},
-            ttl_s=300.0,
+            (gate.runtime.profile_key(), "n14-sticky", *primary), warm,
+            ttl_s=300.0, policy=(300.0, (decisions._slot_identity(warm),)),
         )
         state.save({
             "enabled": True, "ladder": [5.0], "enable_secondary_fallback": True,
@@ -1698,6 +2117,17 @@ def _check_turn_identity(moa: Any, name: str, preset: dict[str, Any]) -> None:
                 counts.append(refs.call_count)
                 refs.reset_mock()
             check(f"New turns refresh identical views, adaptive={adaptive}", counts == [1, 0, 1, 1] and actor.call_count == 4, str(counts))
+            prepared = client.prepare(rows)
+            other = moa.MoAChatCompletions(name, agent=SimpleNamespace(_current_turn_id="three", _interrupt_requested=False))
+            with patch.object(other, "_call_prepared_aggregator", return_value="wrong") as foreign:
+                try:
+                    other.create(messages=longer, _moa_prepared_request=prepared)
+                except decisions.MoaReferenceOutage as exc:
+                    stopped = "policy_changed" in exc.labels
+                else:
+                    stopped = False
+                check(f"Anonymous Classic preparation belongs to its client, adaptive={adaptive}",
+                      stopped and not foreign.called and client.create(messages=rows, _moa_prepared_request=prepared) == "sent")
 
 
 def _check_route_changes(moa: Any, assembly: Any, name: str, preset: dict[str, Any]) -> None:
@@ -1738,6 +2168,27 @@ def _check_route_changes(moa: Any, assembly: Any, name: str, preset: dict[str, A
             health = doctor.run_structured()
             check(f"Legacy {type(raw).__name__} resolves a single advisor", health["ready"] and health["advisors"] == 1)
         presets[name] = preset
+        saved = resolve_moa_preset(host["moa"], name)
+        for case, altered in (
+            ("renamed", {"other": preset}),
+            ("removed", {}),
+            ("edited", {name: dict(preset, aggregator=dict(actor, model="other"))}),
+            ("disabled", {name: dict(preset, enabled=False)}),
+        ):
+            host["moa"]["presets"] = altered
+            queued = SimpleNamespace(_current_turn_id="queued")
+            assembly._append_moa_context(queued, [dict(rows[0])], saved, "probe")
+            check(f"Queued selection rejects {case} preset",
+                  bool(queued._true_moa_oneshot.outage) and not refs.called and not synthesis.called)
+        host["moa"]["presets"] = presets
+        twins = {"first": preset, "second": preset, "other": dict(preset, aggregator=dict(actor, model="other"))}
+        duplicate_host = {"moa": {"presets": twins, "default_preset": "other"}}
+        from true_moa import routes
+        check("Unnamed non-default duplicate presets keep profile rules", routes.one_shot(duplicate_host, dict(preset)).name == "")
+        duplicate_host["moa"]["default_preset"] = "first"
+        check("Unnamed matching default keeps its own policy", routes.one_shot(duplicate_host, dict(preset)).name == "first")
+        custom = routes.one_shot(host, dict(preset, aggregator=dict(actor, model="custom")))
+        check("Direct custom selection remains usable", not custom.issue and custom.name == "")
         pending, _, _ = assembly._prepare_moa_request(agent, rows, None)
         rebuilt, messages, _ = assembly._prepare_moa_request(agent, [{"role": "user", "content": "compressed"}], pending)
         state.save({"language": "vi"})
@@ -1770,9 +2221,22 @@ def _check_effective_status(api: Any, name: str) -> None:
     check("Profile editor distinguishes the effective schedule and insufficient advisors",
           snapshot["schedule"]["attempts"] == 13 and active["attempts"] == 2 and not active["ready"]
           and active["advisors"] == 1 and active["required"] == 2 and "NOT READY" in status and "2 attempts" in status)
+    with patch.object(report, "summary", side_effect=AssertionError("status loaded full history")):
+        chip = api.api_get_status()
+        check("Compact status respects preset quorum and omits history",
+              not chip["ready"] and set(chip) == {"ready", "installed", "enabled", "has_warnings", "language"})
     state.save_preset(name, {}, reset=True)
     restored = api.build_dashboard_snapshot()["doctor"]
-    check("Reset restores active profile readiness", restored["ready"] and restored["attempts"] == 13)
+    check("Reset restores active profile readiness", restored["ready"] and restored["attempts"] == 13 and api.api_get_status()["ready"])
+    for limit, count, waited in ((5, 1, 0), (20, 2, 10), (0, 13, 540)):
+        state.save_preset(name, {"max_elapsed_s": limit})
+        with patch("agent.moa_loop.call_llm", side_effect=AssertionError("preview made a model request")) as model:
+            view = api.build_dashboard_snapshot(preset=name)
+            preview = view["schedule"]["preview"]
+            check(f"Retry preview with elapsed limit {limit} seconds",
+                  not model.called and view["schedule"]["attempts"] == 13 and preview["attempts"] == count
+                  and preview["total_sleep_s"] == waited and view["schedule"]["total_sleep_s"] == 540)
+    state.save_preset(name, {}, reset=True)
     with patch.object(doctor, "run_structured", side_effect=AssertionError("history requested a health check")):
         for days in (1, 7, 30, 90):
             history = api.api_get_history(days)
@@ -1937,6 +2401,9 @@ def _exercise() -> int:
                     "selftest: no MoA preset carrying an enabled reference model was found; "
                     "set TRUE_MOA_TEST_PRESET or configure moa.presets."
                 )
+        from hermes_cli.moa_config import _normalize_preset
+
+        preset = _normalize_preset(preset)
         refs = [s for s in (preset.get("reference_models") or []) if s.get("enabled", True)]
         check(f"A3 preset '{preset_name}' carries a reference model", bool(refs),
               ", ".join(moa_loop._slot_label(s) for s in refs))
@@ -1947,6 +2414,7 @@ def _exercise() -> int:
             (_check_outage_and_recovery, (moa_loop, preset_name, aux_client, first_slot_model, original_state)),
             (_check_backup_cascade, (moa_loop, preset_name, preset)),
             (_check_selective_retry, (moa_loop, preset_name, preset)),
+            (_check_interrupted_retry, (moa_loop, preset_name, preset)),
             (_check_one_shot_outages, (moa_loop, turn_assembly, turn_api_req, conv_loop)),
             (_check_commands_and_quorum, (moa_loop, preset_name, preset)),
             (_check_native_policy, ()),
@@ -1960,6 +2428,8 @@ def _exercise() -> int:
             (_check_sticky_and_empty, (moa_loop, preset_name, preset, hermes_plugins)),
             (_check_smart_controls, (api_mod,)),
             (_check_presets, (moa_loop, turn_assembly, api_mod, preset_name, preset)),
+            (_check_strategic, (moa_loop, turn_assembly, api_mod, preset_name, preset)),
+            (_check_native_strategic_fail_closed, (api_mod, preset_name, preset)),
             (_check_provider_policies, ()),
             (_check_compatibility, (moa_loop,)),
             (_check_policy_changes, (moa_loop, turn_assembly, turn_api_req, preset_name, preset)),

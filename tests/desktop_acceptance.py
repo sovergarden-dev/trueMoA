@@ -48,12 +48,25 @@ def stage(home: Path, port: int) -> None:
     now = time.time()
     base = {"ts": now, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "turn": "sample", "preset": "lab"}
     calls = [
-        dict(base, event="reference_call", label="mock:alpha", latency_ms=125, latency_source="worker", outcome="failed", attempt=1),
+        dict(base, event="reference_call", label="mock:alpha", latency_ms=125, latency_source="worker", outcome="failed",
+             attempt=1, input_tokens=0, output_tokens=0),
         dict(base, event="reference_retry", attempt=1, delay_s=10, retry_after_s=0),
         dict(base, event="reference_wait", attempt=1, actual_ms=10250, wait_result="slept"),
         dict(base, event="reference_call", label="mock:beta", latency_ms=950, latency_source="worker", outcome="ok",
-             attempt=2, cost_status="estimated", cost_usd="0.012345", backup=True),
+             attempt=2, cost_status="estimated", cost_usd="0.012345", backup=True, input_tokens=45, output_tokens=3),
         dict(base, event="advisor_turn", outcome="accepted", attempts=2, total=1, healthy=1),
+        dict(base, event="reference_call", preset="delayed", turn="pending", label="mock:alpha", outcome="failed",
+             latency_ms=0, latency_source="worker", attempt=1),
+        dict(base, event="gate_interrupted", preset="delayed", turn="pending", attempt=2),
+        dict(base, event="reference_call", preset="delayed", turn="pending", label="mock:late", outcome="late",
+             latency_source="unknown", attempt=2, usage_reported=False),
+        dict(base, event="strategic_review", stage="before_release", outcome="APPROVE", calls=2, task_calls=2, task_usage_calls=1,
+             task_input_tokens=45, task_output_tokens=3, task_reasoning_tokens=4, task_priced=1, task_cost_usd="0.012345"),
+        dict(base, event="strategic_review", turn="cancelled", stage="after_release", outcome="UNCONFIRMED", reason="CALL_MISMATCH",
+             task_calls=2, task_usage_calls=1, task_input_tokens=45, task_output_tokens=3, task_reasoning_tokens=0,
+             task_priced=1, task_cost_usd="0.012345"),
+        dict(base, event="strategic_review", turn="unknown", stage="after_release", outcome="UNCONFIRMED", reason="TIMEOUT",
+             calls=0, task_calls=1, task_usage_calls=0),
     ]
     daily = reports / time.strftime("gate-%Y%m%d.jsonl", time.localtime(now))
     daily.write_text("".join(json.dumps(event) + "\n" for event in calls), encoding="utf-8")
