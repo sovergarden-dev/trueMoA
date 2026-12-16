@@ -1453,6 +1453,9 @@ def _explicit_cases(server: Provider, package: Any, success: Any, loop: asyncio.
     from hermes_cli.model_normalize import normalize_model_for_provider
 
     profile = config.read_user_config_raw()
+    layout = package.gate.status()["layout"]
+    expected = os.environ.get("TRUE_MOA_EXPECT_LAYOUT", "")
+    assert layout in {"legacy_9", "modern_8"} and (not expected or layout == expected), layout
     profile["moa"]["presets"]["sim"] = dict(profile["moa"]["presets"]["lab"])
     profile["moa"]["default_preset"] = "sim"
     config.save_config(profile, strip_defaults=False)
@@ -1463,7 +1466,7 @@ def _explicit_cases(server: Provider, package: Any, success: Any, loop: asyncio.
     profile["moa"]["default_preset"] = "lab"
     config.save_config(profile, strip_defaults=False)
     prompt = "TASK_STRATEGICQUEUE List files"
-    for name, selection in (("saved", saved), ("legacy", moa_config._normalize_preset(saved))):
+    for name, selection in (("saved", saved), ("legacy", moa_config._normalize_preset(saved))) if layout == "legacy_9" else ():
         body = json.dumps({"prompt": prompt, "config": selection}).encode()
         _, decoded = moa_config.decode_moa_turn(moa_config.MOA_MARKER_PREFIX + base64.urlsafe_b64encode(body).decode())
         agent = SimpleNamespace(session_id=name, _current_turn_id="queue")
@@ -1516,6 +1519,42 @@ def _explicit_cases(server: Provider, package: Any, success: Any, loop: asyncio.
         client.create(messages=rows, _moa_prepared_request=client.prepare(rows))
     assert [row["model"] for row in server.posts["STRATEGICGATEWAY"]] == ["main", "alpha", "main"]
     success("The Gateway command consults once while a routine turn on the same preset works directly")
+
+    if "_hm_cmd_moa" not in vars(GatewayInboundMixin):
+        from gateway.session_moa_turn import arm_admitted_moa, restore_moa_turn, stamp_moa_turn
+
+        routes_mod = sys.modules[package.__name__ + ".routes"]
+
+        for case in ("policy_changed", "stripped"):
+            marker = "STRATEGIC" + case.upper().replace("_", "")
+            drift = f"TASK_{marker} List files"
+            event = SimpleNamespace(get_command_args=lambda text=drift: text, text="/moa " + drift, message_id=case)
+            with patch("gateway.session_policy.policy_for_source", return_value=None):
+                loop.run_until_complete(runner._hm_cmd_moa(event, source, "key"))
+            envelope = {}
+            stamp_moa_turn(event, envelope)
+            wire = json.loads(json.dumps(envelope))
+            if case == "stripped":
+                assert wire["moa_turn_v1"].pop(routes_mod._SELECTION)
+            else:
+                package.state.save_preset("lab", {"advisor_mode": "strategic", "custom_retries": 3})
+            restored = SimpleNamespace()
+            restore_moa_turn(wire, restored)
+            arm_admitted_moa(runner, "key", restored)
+            agent = SimpleNamespace(session_id=case, _current_turn_id=case, _interrupt_requested=False)
+            rows = [{"role": "user", "content": drift}]
+            try:
+                moa_loop.bind_moa_runtime(
+                    agent, normalize_model_for_provider(session.conversation.model_override["model"], "moa"))
+                client = agent.client.chat.completions
+                client.create(messages=rows, _moa_prepared_request=client.prepare(rows))
+            except package.gate.MoaReferenceOutage as exc:
+                assert "policy_changed" in exc.labels, exc.labels
+            else:
+                raise AssertionError(f"queued turn ran after {case}")
+            package.state.save_preset("lab", {"advisor_mode": "strategic", "custom_retries": 1})
+            assert marker not in server.posts
+        success("A queued Gateway turn stops when its saved policy changed or lost its policy stamp")
 
 
 def _unlocked_interleavings(server: Provider, package: Any, manager: Any, success: Any) -> None:
@@ -2313,22 +2352,42 @@ def _run_cases(server: Provider, folder: Path, loop: asyncio.AbstractEventLoop, 
         for metric in ("retried_runs", "recovered_runs"):
             assert summary["reference_telemetry"][metric] == metrics[metric]
         success("cooldown suppresses redundant waits and records only dispatched calls")
-        from agent import turn_request_assembly
-        from hermes_cli.moa_config import MOA_MARKER_PREFIX, decode_moa_turn, resolve_moa_preset
+        from types import SimpleNamespace
 
+        from agent import turn_request_assembly
+        from hermes_cli.model_normalize import normalize_model_for_provider
+
+        routes_mod = sys.modules[package.__name__ + ".routes"]
         package.save({"cooldown_s": 0, "custom_retries": 1})
         profile = config.read_user_config_raw()
-        saved = resolve_moa_preset(profile["moa"], "lab")
+        legacy_layout = package.gate.status()["layout"] == "legacy_9"
+        if legacy_layout:
+            from hermes_cli.moa_config import MOA_MARKER_PREFIX, decode_moa_turn, resolve_moa_preset
+
+            saved = resolve_moa_preset(profile["moa"], "lab")
+        explicit = routes_mod.ExplicitPreset.capture("lab")
         profile["moa"]["presets"]["lab"]["enabled"] = False
         config.save_config(profile, strip_defaults=False)
-        encoded = base64.urlsafe_b64encode(json.dumps({"config": saved, "prompt": "TASK_QUEUED"}).encode()).decode()
-        _, decoded = decode_moa_turn(MOA_MARKER_PREFIX + encoded)
-        for selection in (saved, decoded):
-            agent = type("QueuedTurn", (), {"_current_turn_id": "queued"})()
-            rows = [{"role": "user", "content": "TASK_QUEUED"}]
-            turn_request_assembly._append_moa_context(agent, rows, selection, "TASK_QUEUED")
-            assert agent._true_moa_oneshot.outage and "QUEUED" not in server.posts
-        success("a saved or decoded one-shot selection cannot outlive its disabled preset")
+        if legacy_layout:
+            encoded = base64.urlsafe_b64encode(json.dumps({"config": saved, "prompt": "TASK_QUEUED"}).encode()).decode()
+            _, decoded = decode_moa_turn(MOA_MARKER_PREFIX + encoded)
+            for selection in (saved, decoded):
+                agent = type("QueuedTurn", (), {"_current_turn_id": "queued"})()
+                rows = [{"role": "user", "content": "TASK_QUEUED"}]
+                turn_request_assembly._append_moa_context(agent, rows, selection, "TASK_QUEUED")
+                assert agent._true_moa_oneshot.outage and "QUEUED" not in server.posts
+        agent = SimpleNamespace(session_id="queued-disabled", _current_turn_id="queued", _interrupt_requested=False)
+        rows = [{"role": "user", "content": "TASK_QUEUED"}]
+        try:
+            moa_loop.bind_moa_runtime(agent, normalize_model_for_provider(explicit, "moa"))
+            client = agent.client.chat.completions
+            client.create(messages=rows, _moa_prepared_request=client.prepare(rows))
+        except package.gate.MoaReferenceOutage:
+            pass
+        else:
+            raise AssertionError("a disabled preset served a queued turn")
+        assert "QUEUED" not in server.posts
+        success("a queued selection cannot outlive its disabled preset")
         profile["moa"]["presets"]["lab"]["enabled"] = True
         config.save_config(profile, strip_defaults=False)
         turn("WARM", package)

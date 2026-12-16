@@ -118,7 +118,7 @@ def main() -> None:
         desktop = core / "apps" / "desktop"
         if not (desktop / "dist" / "electron-main.mjs").is_file():
             raise RuntimeError("Set PYTHONPATH to a Hermes checkout with a built apps/desktop")
-        for name in ("DISPLAY", "XAUTHORITY", "SYSTEMDRIVE", "PROCESSOR_ARCHITECTURE"):
+        for name in ("DISPLAY", "XAUTHORITY", "SYSTEMDRIVE", "PROCESSOR_ARCHITECTURE", "TRUE_MOA_EXPECT_LAYOUT"):
             if name in os.environ:
                 env[name] = os.environ[name]
         if sys.platform == "linux":

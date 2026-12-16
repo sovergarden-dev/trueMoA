@@ -75,6 +75,8 @@ def isolated_environment(retries: int = 13) -> Iterator[dict[str, str]]:
             "providers": {"apo": {"api": "http://127.0.0.1:1/v1", "api_mode": "chat_completions", "key_env": "MOA_TEST_KEY"}},
         }
         env["MOA_TEST_KEY"] = "offline-fixture"
+        if "TRUE_MOA_EXPECT_LAYOUT" in os.environ:
+            env["TRUE_MOA_EXPECT_LAYOUT"] = os.environ["TRUE_MOA_EXPECT_LAYOUT"]
         (app / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         (data / "state.json").write_text("{}", encoding="utf-8")
         yield env

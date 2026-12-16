@@ -234,7 +234,8 @@ async function checkSettings(page, expect) {
   await expect(text('Restore defaults')).toHaveCount(0)
   await text('Re-verify Gate').click()
   await expect(text('MoA ready')).toBeVisible()
-  await expect(page.getByText(/9\/9 seams/)).toBeVisible()
+  const seams = { modern_8: '8', legacy_9: '9' }[process.env.TRUE_MOA_EXPECT_LAYOUT] || '(?:8|9)'
+  await expect(page.getByText(new RegExp(`${seams}\\/${seams} seams`))).toBeVisible()
   console.log('PASS reload, cancel reset, confirmed reset and live hook check')
 
   await text('Test protection offline').click()

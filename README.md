@@ -176,7 +176,7 @@ Under **Settings → Plugins → True MoA → Settings for**, choose **Profile d
 
 If restoring one backup setting would enable failover with an empty list, choose **Restore both backup settings** or **Cancel**. If a preset blocks a change to profile defaults, choose a backup or turn off failover in the named preset first. A warm backup belongs to its profile and preset. Changing the ordered chain or its retention time invalidates the old choice.
 
-The header identifies the preset under inspection and the required and active advisor counts. In Classic, the configured attempts per advisor and the forecast appear together. The forecast assumes immediate failures and applies the time and wait limits. For example, with five attempts and the generated schedule, a five-second limit allows one attempt and a twenty-second limit allows two. Use `/true-moa status` or `hermes true-moa status` to inspect the active or default preset. A preset with too few advisors reports **NOT READY** even if all nine integration points are installed.
+The header identifies the preset under inspection and the required and active advisor counts. In Classic, the configured attempts per advisor and the forecast appear together. The forecast assumes immediate failures and applies the time and wait limits. For example, with five attempts and the generated schedule, a five-second limit allows one attempt and a twenty-second limit allows two. Use `/true-moa status` or `hermes true-moa status` to inspect the active or default preset. A preset with too few advisors reports **NOT READY** even if all integration points are installed.
 
 True MoA records the preset and its policy for queued one-shot requests. An older unnamed selection can run when its normalized settings identify one preset or all matches have the same effective policy. If the matches differ or the saved policy changes, select the preset again and retry. Explicit `/moa` consultations report exhausted budgets and invalid verdicts. Direct custom configurations remain supported. True MoA rechecks cached routes when a provider or address disappears.
 
@@ -233,7 +233,7 @@ In any active Hermes session:
 - `/true-moa quorum [all | <1..8>]` — Require every reference (`all`) or at least `K` healthy advisors after retries.
 - `/true-moa doctor` — Run offline health diagnostics across seams, PM workspace hygiene, presets, credentials, and cache efficiency.
 - `/true-moa report` — Display recent gate failure and retry telemetry (90-day rolling retention).
-- `/true-moa retry` — Force re-probe and re-wrap all 9 seams.
+- `/true-moa retry` — Force re-probe and re-wrap all verified seams.
 
 From terminal:
 ```bash
@@ -255,7 +255,7 @@ hermes true-moa quorum 2
 <a id="architecture"></a>
 ## Architectural Seams & Guarantees
 
-In-process mode verifies nine primary methods, shares their dispatchers across profiles, and registers the Strategic tool (`true_moa_consult`) and lifecycle hooks (`pre_tool_call`, `post_tool_call`, `on_session_end`). Additional adapters cover the one-shot request boundary, auxiliary fallback selection, and per-worker timing. The last profile releases the dispatchers. When Hermes exposes official `native_hooks` (`moa_fanout_verdict`, `auxiliary_fallback_policy`), Hermes owns Classic retry dispatch while Strategic presets fail closed until switched back to Classic.
+In-process mode verifies eight core methods on Hermes 1.0.5 and later (nine on Hermes 0.23.0–1.0.3, which still ship the legacy inline-marker one-shot hook), shares their dispatchers across profiles, and registers the Strategic tool (`true_moa_consult`) and lifecycle hooks (`pre_tool_call`, `post_tool_call`, `on_session_end`). Additional adapters cover the one-shot request boundary, auxiliary fallback selection, and per-worker timing. The last profile releases the dispatchers. When Hermes exposes official `native_hooks` (`moa_fanout_verdict`, `auxiliary_fallback_policy`), Hermes owns Classic retry dispatch while Strategic presets fail closed until switched back to Classic.
 
 | Seam | Rule & Guarantee |
 | :--- | :--- |
@@ -265,7 +265,7 @@ In-process mode verifies nine primary methods, shares their dispatchers across p
 | `MoAChatCompletions._build_guidance` | Ensures an all-failed advisory list never converts to unguided prompt text. |
 | `MoAChatCompletions._fanout_cache_key` | Runs Smart Adaptive Fan-Out decisions to skip redundant mechanical tool iterations while keeping errors/compaction/keepalive covered. |
 | `moa_loop._trim_messages_for_reference` | Applies static concise advisory guidance and prefix-safe 25% chunked history trimming when over window. |
-| `moa_loop.aggregate_moa_context` | Extends selective retry, secondary fallback, and fail-closed gating to one-shot `/moa` turns. |
+| `moa_loop.aggregate_moa_context` | Hermes 0.23.0–1.0.3 only (removed in 1.0.5, where `/moa` runs as a queued Gateway turn): extends selective retry, secondary fallback, and fail-closed gating to one-shot `/moa` turns. |
 | `turn_api_request.build_api_request` | Surfaces one-shot `/moa` outages inside Hermes' API error handler before the main model is called. |
 | `auxiliary_client._try_main_agent_model_fallback` | Refuses fallback for `moa_reference` tasks (`(None, None, "")`). |
 
@@ -284,7 +284,7 @@ Run `python selftest.py` from the plugin root using a Python environment with He
 
 Run `python tests/http_acceptance.py` in the same environment to exercise Hermes against a local HTTP server on an ephemeral port. The suite checks endpoint changes, opaque request IDs, recovery, timeouts, broken streams, concurrent profile use and interleaved preset saves. The log shows startup time, elapsed time per case and POST counts for transport scenarios. The fixture skips the Hermes delay between transient retries while retaining the HTTP requests and timeouts. On a 90-second timeout, the error includes the latest available progress. The Desktop offline check runs separately with networking blocked.
 
-CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate integration job pins Hermes 0.23.2 and 1.0.2 by commit and runs both suites on Python 3.14. Each run reports PASS, FAIL and SKIP separately. The native hook cases require both Hermes verdict APIs.
+CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate integration job pins Hermes 0.23.2, 1.0.3 and 1.0.5 by commit and runs both suites on Python 3.14. Each run reports PASS, FAIL and SKIP separately. The native hook cases require both Hermes verdict APIs.
 
 ---
 

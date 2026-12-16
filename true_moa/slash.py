@@ -312,7 +312,7 @@ def _status_block() -> str:
     attempts = int(info.get("ladder_attempts") or (len(info["ladder"]) + 1))
     quorum = int(info.get("min_healthy_references") or 0)
     quorum_desc = i18n.msg("status_quorum_all", lang=lang) if quorum <= 0 else i18n.msg("status_quorum_min", lang=lang, count=quorum)
-    total_seams = int(info.get("total_seams") or len(gate._TARGETS))
+    total_seams = int(info.get("total_seams") or 0) or "?"
     mode_tag = (
         i18n.msg("status_mode_native", lang=lang)
         if info.get("mode") == "native_hooks"

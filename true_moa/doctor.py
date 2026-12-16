@@ -256,7 +256,7 @@ def run_structured(
         elif not selected and native_compat["strategic_default"]:
             issues.append(i18n.msg("strategic_native", lang=target_lang))
             add_check("advisor_mode", "fail", "Strategic Advisor", issues[-1])
-    total_seams = int(info.get("total_seams") or len(gate._TARGETS))
+    total_seams = int(info.get("total_seams") or 0) or "?"
     gate_installed = bool(info["installed"]) and not (mode == "native_hooks" and native_compat["hooks_missing"])
     if gate_installed:
         seam_desc = (

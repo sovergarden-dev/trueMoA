@@ -206,12 +206,18 @@ def wrap_restore(original: Callable[..., Any]) -> Callable[..., Any]:
     def restore(envelope: Any, event: Any) -> None:
         original(envelope, event)
         saved = envelope.get("moa_turn_v1")
-        if saved and _SELECTION in saved:
-            preset = ExplicitPreset(saved["preset"])
-            preset.policy = saved[_SELECTION]
+        name = saved.get("preset") if isinstance(saved, dict) else None
+        if not (isinstance(name, str) and name):
+            return
+        stamp = saved.get(_SELECTION)
+        if isinstance(stamp, str) and stamp:
+            preset = ExplicitPreset(name)
+            preset.policy = stamp
             event._moa_preset = preset
-        elif saved and state.enabled():
-            event._moa_preset = ExplicitPreset.capture(saved["preset"])
+        elif state.enabled():
+            preset = ExplicitPreset(name)
+            preset.policy = ""
+            event._moa_preset = preset
 
     return restore
 

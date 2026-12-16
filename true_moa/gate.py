@@ -157,7 +157,7 @@ def _wrap_build_api_request(original: Callable[..., Any]) -> Callable[..., Any]:
             receipt.verify(kwargs.get("api_messages"), _policy(state.for_preset(receipt.preset_name)))
         if getattr(agent, "provider", None) == "moa" and state.enabled():
             prepared = kwargs.get("_moa_prepared_request")
-            if not isinstance(prepared, dict) or _live_bindings()[1]:
+            if not isinstance(prepared, dict) or not _compat.get("installed") or _live_bindings()[1]:
                 raise MoaReferenceOutage(("inactive_gate",), 0, 0.0)
             owner = getattr(getattr(getattr(agent, "client", None), "chat", None), "completions", None)
             packet = dict(prepared)
@@ -208,6 +208,9 @@ def _wrap_model_fallback(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 _NATIVE_OPT_SEAMS: tuple[str, ...] = ("moa._fanout_cache_key", "moa._trim_messages_for_reference")
+_LEGACY_TARGET = "moa.aggregate_moa_context"
+_LEGACY_SUPPORT = ("config.decode_moa_turn", "assembly._append_moa_context")
+_CORE_TARGETS = {key: spec for key, spec in _TARGETS.items() if key != _LEGACY_TARGET}
 
 
 _SUPPORT: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -223,6 +226,7 @@ _SUPPORT: dict[str, tuple[str, tuple[str, ...]]] = {
     "moa._settle_interrupted": ("_settle_interrupted", ("futures", "results", "reference_models", "late_accounting_sink")),
     "moa.call_llm": ("call_llm", ()),
 }
+_CORE_SUPPORT = {key: spec for key, spec in _SUPPORT.items() if key not in _LEGACY_SUPPORT}
 _PROBES = {"moa._run_reference", "moa.call_llm", "moa._settle_interrupted"}
 
 
@@ -235,6 +239,44 @@ _DIRECT_GATEWAY: dict[str, tuple[str, tuple[str, ...]]] = {
     "gateway.command": ("_hm_cmd_moa", ("event", "source", "_quick_key"))
 }
 _gateway_support: dict[str, tuple[str, tuple[str, ...]]] = {}
+_installed_layout = ""
+_installed_targets: tuple[str, ...] = ()
+_installed_support: dict[str, tuple[str, tuple[str, ...]]] = {}
+_ABSENT: Any = object()
+
+SeamSpec = dict[str, tuple[str, tuple[str, ...]]]
+
+
+def resolve_seam_layout(
+    moa: Any, moa_config: Any, assembly: Any, gateway: SeamSpec,
+) -> tuple[str, tuple[str, ...], SeamSpec, list[str], str]:
+    """Pick the verified seam layout: all legacy one-shot hooks present (9) or all absent (8), never a mix."""
+    legacy = {
+        _LEGACY_TARGET: getattr(moa, "aggregate_moa_context", _ABSENT),
+        "config.decode_moa_turn": getattr(moa_config, "decode_moa_turn", _ABSENT),
+        "assembly._append_moa_context": getattr(assembly, "_append_moa_context", _ABSENT),
+        "config.MOA_MARKER_PREFIX": getattr(moa_config, "MOA_MARKER_PREFIX", _ABSENT),
+    }
+    present = [key for key, value in legacy.items() if value is not _ABSENT]
+    if len(present) == len(legacy):
+        marker = legacy["config.MOA_MARKER_PREFIX"]
+        if not (isinstance(marker, str) and marker.strip()):
+            return "", (), {}, ["config.MOA_MARKER_PREFIX (invalid marker)"], "Invalid legacy MoA marker"
+        return "legacy_9", tuple(_TARGETS), dict(_SUPPORT), [], ""
+    if not present:
+        if gateway != _QUEUED_GATEWAY:
+            return "", (), {}, ["gateway.session_moa_turn (required without the legacy one-shot path)"], \
+                "Unsupported MoA layout without the queued gateway"
+        return "modern_8", tuple(_CORE_TARGETS), dict(_CORE_SUPPORT), [], ""
+    return "", (), {}, [key for key in legacy if key not in present], "Partial legacy MoA seam layout"
+
+
+def _clear_layout() -> None:
+    global _gateway_support, _installed_layout, _installed_targets, _installed_support
+    _gateway_support = {}
+    _installed_layout = ""
+    _installed_targets = ()
+    _installed_support = {}
 
 
 def _load_gateway() -> dict[str, tuple[str, tuple[str, ...]]]:
@@ -279,10 +321,12 @@ def _owners() -> dict[str, Any]:
 
 
 def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], list[str], str]:
-    global _gateway_support
+    global _gateway_support, _installed_layout, _installed_targets, _installed_support
     checked = list(target_keys)
     missing: list[str] = []
     native = target_keys == _NATIVE_OPT_SEAMS
+    layout = ""
+    support: SeamSpec = {}
     try:
         importlib.import_module(_MOA_MODULE)
         if not native:
@@ -293,6 +337,13 @@ def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], li
     except Exception as exc:
         return checked, [], missing, f"import failed: {exc}"
 
+    if not native:
+        layout, target_keys, support, layout_missing, layout_error = resolve_seam_layout(
+            sys.modules.get(_MOA_MODULE), sys.modules.get("hermes_cli.moa_config"),
+            sys.modules.get(_ASSEMBLY_MODULE), gateway)
+        if layout_error:
+            return checked, [], layout_missing, layout_error
+        checked = list(target_keys)
     owners = _owners()
     factories = {
         "moa.prepare": delivery._wrap_prepare,
@@ -322,13 +373,13 @@ def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], li
     }
     selected = {key: _TARGETS[key] for key in target_keys}
     if not native:
-        selected.update(_SUPPORT)
+        selected.update(support)
         selected.update(gateway)
     bindings: dict[str, runtime.Binding] = {}
     for key, (name, expected) in selected.items():
         owner = owners[key]
         current = getattr(owner, name, None)
-        if current is None and key in _SUPPORT and (key.startswith("aux.") or key == "moa._settle_interrupted"):
+        if current is None and key in support and (key.startswith("aux.") or key == "moa._settle_interrupted"):
             continue
         if not callable(current):
             missing.append(f"{key} (attribute absent)")
@@ -347,17 +398,19 @@ def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], li
         return checked, [], missing, f"patch failed: {exc}"
     if not native:
         _gateway_support = gateway
+        _installed_layout, _installed_targets, _installed_support = layout, target_keys, support
     return checked, list(target_keys), [], ""
 
 
 def _live_bindings() -> tuple[list[str], list[str]]:
     with _lock:
         owners = _owners()
-        keys = _NATIVE_OPT_SEAMS if _native_mode_active else tuple(_TARGETS)
+        keys = _NATIVE_OPT_SEAMS if _native_mode_active else (_installed_targets or tuple(_TARGETS))
         active = [key for key in keys if runtime.registry.active(_token, key, owners[key])]
         missing = [key for key in keys if key not in active]
         if not _native_mode_active:
-            for key, (name, _) in {**_SUPPORT, **_gateway_support}.items():
+            missing.extend(_layout_drift())
+            for key, (name, _) in {**(_installed_support or _SUPPORT), **_gateway_support}.items():
                 if key in _PROBES:
                     continue
                 if key.startswith("aux.") and not hasattr(owners[key], name):
@@ -366,6 +419,21 @@ def _live_bindings() -> tuple[list[str], list[str]]:
                     missing.append(key)
             missing.extend(checkpoints.missing())
         return active, missing
+
+
+def _layout_drift() -> list[str]:
+    moa_config = sys.modules.get("hermes_cli.moa_config")
+    if _installed_layout == "legacy_9":
+        marker = getattr(moa_config, "MOA_MARKER_PREFIX", _ABSENT)
+        return [] if isinstance(marker, str) and marker.strip() else ["config.MOA_MARKER_PREFIX"]
+    if _installed_layout == "modern_8":
+        legacy = (
+            (sys.modules.get(_MOA_MODULE), "aggregate_moa_context"), (moa_config, "decode_moa_turn"),
+            (moa_config, "MOA_MARKER_PREFIX"), (sys.modules.get(_ASSEMBLY_MODULE), "_append_moa_context"),
+        )
+        if any(getattr(module, name, _ABSENT) is not _ABSENT for module, name in legacy):
+            return ["layout_drift"]
+    return []
 
 
 def install(force: bool = False) -> dict[str, Any]:
@@ -390,13 +458,14 @@ def install(force: bool = False) -> dict[str, Any]:
             "ok": not error, "installed": not error, "mode": "in_process",
             "core_version": _core_version(), "plugin_version": PLUGIN_VERSION, "target_core": TARGET_CORE,
             "checked": checked, "wrapped": wrapped, "missing": missing, "error": error,
+            "layout": _installed_layout, "total_seams": len(_installed_targets),
         }
         if error:
             report.event("gate_install_failed", core_version=_compat["core_version"], missing=missing)
             logger.warning("true-moa: cannot apply gate (%s) — %s", error, missing)
         else:
             report.event("gate_installed", core_version=_compat["core_version"], plugin_version=PLUGIN_VERSION,
-                         wrapped=wrapped, enabled=state.enabled())
+                         wrapped=wrapped, enabled=state.enabled(), layout=_installed_layout)
         return dict(_compat)
 
 
@@ -875,7 +944,8 @@ def uninstall() -> dict[str, Any]:
         _verdict_turn_state.clear()
         _aux_pending_msgs.clear()
         optimize.reset_trackers()
-        _compat = dict(_compat, installed=_native_mode_active, ok=_native_mode_active, wrapped=[])
+        _clear_layout()
+        _compat = dict(_compat, installed=_native_mode_active, ok=_native_mode_active, wrapped=[], layout="", total_seams=0)
         if restored:
             report.event("gate_removed", restored=restored)
         return {"restored": restored, "ok": True}
@@ -942,7 +1012,8 @@ def status(
         "chunked_context_trim": bool(config.get("chunked_context_trim", True)),
         "concise_advisory": bool(config.get("concise_advisory", False)),
         "guard_empty_responses": bool(config.get("guard_empty_responses", True)),
-        "total_seams": len(_TARGETS),
+        "layout": "native_hooks" if _native_mode_active else (_installed_layout or str(_compat.get("layout") or "")),
+        "total_seams": len(_NATIVE_OPT_SEAMS) if _native_mode_active else (len(_installed_targets) or int(_compat.get("total_seams") or 0)),
         "opt_seams_degraded": bool(_native_mode_active and (missing or _compat.get("opt_seams_degraded"))),
         "opt_seams_error": str(_compat.get("opt_seams_error") or (", ".join(missing) if _native_mode_active else "")),
         "core_version": _compat.get("core_version") or _core_version(),

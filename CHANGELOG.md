@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Verify one of two seam layouts per Hermes core (`modern_8` on Hermes `1.0.5` and later, `legacy_9` on `0.23.0`–`1.0.3`), reject any partial mix of the legacy one-shot hooks and any later layout drift, and report the verified seam total in `gate.status()`, Doctor, `/true-moa status` and the Desktop badge instead of a fixed nine.
+- Run the CI integration matrix on Hermes `0.23.2`, `1.0.3` and `1.0.5` and pin the Desktop regression job to Hermes `1.0.5`, each with the expected seam layout.
+
+### Fixed
+
+- Install on Hermes `1.0.5`, which removed the legacy inline-marker `/moa` seams (`aggregate_moa_context`, `decode_moa_turn`, `_append_moa_context`), so the gate no longer fails to attach and leaves a fresh process on stock fail-open.
+- Stop a queued Gateway `/moa` turn with `policy_changed` when its saved policy stamp is missing or the preset policy changed, and ignore malformed queued envelopes instead of raising.
+- Keep prepared MoA requests failing closed after a failed forced re-verification.
+
 ## [1.9.1] - 2026-12-16
 
 ### Changed

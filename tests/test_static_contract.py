@@ -1741,3 +1741,57 @@ def test_reference_call_producer_parity_and_attempt_id_dedup(tmp_path: Path, mon
     assert rec_late("mock:alpha", late_acct) is True
     assert rec_late.claim("mock:alpha") is False
     assert report.summary()["reference_telemetry"]["calls"] == 5
+
+
+def test_seam_layout_accepts_only_all_or_none_of_the_legacy_one_shot_hooks(monkeypatch) -> None:
+    from itertools import product
+    from types import SimpleNamespace
+
+    from true_moa import gate
+
+    results = {}
+    for flags in product((False, True), repeat=4):
+        moa = SimpleNamespace(**({"aggregate_moa_context": print} if flags[0] else {}))
+        config = SimpleNamespace(**{**({"decode_moa_turn": print} if flags[1] else {}), **({"MOA_MARKER_PREFIX": "MOA:"} if flags[3] else {})})
+        assembly = SimpleNamespace(**({"_append_moa_context": print} if flags[2] else {}))
+        layout, targets, support, missing, error = gate.resolve_seam_layout(moa, config, assembly, gate._QUEUED_GATEWAY)
+        results[flags] = (layout, len(targets), bool(support), bool(error))
+    assert len(results) == 16
+    assert results[(True,) * 4] == ("legacy_9", 9, True, False)
+    assert results[(False,) * 4] == ("modern_8", 8, True, False)
+    assert all(value == ("", 0, False, True) for key, value in results.items() if key not in {(True,) * 4, (False,) * 4})
+
+    legacy = (SimpleNamespace(aggregate_moa_context=print), SimpleNamespace(decode_moa_turn=print, MOA_MARKER_PREFIX=" "),
+              SimpleNamespace(_append_moa_context=print))
+    assert gate.resolve_seam_layout(*legacy, gate._DIRECT_GATEWAY)[4] == "Invalid legacy MoA marker"
+    modern = (SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    assert gate.resolve_seam_layout(*modern, gate._DIRECT_GATEWAY)[4] == "Unsupported MoA layout without the queued gateway"
+
+    monkeypatch.setattr(gate, "_native_mode_active", False)
+    monkeypatch.setattr(gate, "_installed_layout", "legacy_9")
+    monkeypatch.setattr(gate, "_installed_targets", tuple(gate._TARGETS))
+    monkeypatch.setattr(gate, "_installed_support", dict(gate._SUPPORT))
+    monkeypatch.setattr(gate, "_gateway_support", {})
+    monkeypatch.setitem(sys.modules, "hermes_cli.moa_config", SimpleNamespace())
+    _, missing = gate._live_bindings()
+    assert {"moa.aggregate_moa_context", "config.MOA_MARKER_PREFIX"} <= set(missing)
+    monkeypatch.setattr(gate, "_installed_layout", "modern_8")
+    monkeypatch.setattr(gate, "_installed_targets", tuple(gate._CORE_TARGETS))
+    monkeypatch.setitem(sys.modules, "hermes_cli.moa_config", SimpleNamespace(MOA_MARKER_PREFIX="MOA:"))
+    assert "layout_drift" in gate._live_bindings()[1]
+
+    from true_moa import routes, state
+
+    monkeypatch.setattr(state, "enabled", lambda: True)
+    restore = routes.wrap_restore(lambda envelope, event: None)
+    stripped, malformed = SimpleNamespace(), SimpleNamespace()
+    restore({"moa_turn_v1": {"preset": "lab"}}, stripped)
+    restore({"moa_turn_v1": {}}, malformed)
+    assert stripped._moa_preset == "lab" and stripped._moa_preset.policy == ""
+    assert not hasattr(malformed, "_moa_preset")
+
+
+def test_desktop_never_invents_a_seam_total() -> None:
+    script = (REPO_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
+    assert not re.search(r"total_seams\s*\|\|\s*9|total\s*=\s*9", script)
+    assert script.count("${total || '?'}") == 2

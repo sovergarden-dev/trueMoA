@@ -73,6 +73,10 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         FAILURES.append(name)
 
 
+def _legacy() -> bool:
+    return gate.status()["layout"] == "legacy_9"
+
+
 def main() -> int:
     result = offline.run()
     print(result["log"], end="")
@@ -112,14 +116,25 @@ def _check_policy_changes(moa: Any, assembly: Any, api: Any, preset_name: str, p
                   run.call_count == 2 and blocked and not actor.called and bool(prepared.get("_true_moa_outage")))
     agent = SimpleNamespace(_interrupt_requested=False)
     with patch.object(moa, "_run_references_parallel", side_effect=RuntimeError("executor unavailable")):
-        assembly._append_moa_context(agent, messages, preset, "probe")
-        stopped = False
-        with patch.object(api, "build_request_payload") as payload:
-            try:
-                api.build_api_request(agent, api_messages=messages, _moa_prepared_request=None)
-            except gate.MoaReferenceOutage:
-                stopped = True
-        check("P4 one-shot executor exception blocks the main request", stopped and not payload.called)
+        if _legacy():
+            assembly._append_moa_context(agent, messages, preset, "probe")
+            stopped = False
+            with patch.object(api, "build_request_payload") as payload:
+                try:
+                    api.build_api_request(agent, api_messages=messages, _moa_prepared_request=None)
+                except gate.MoaReferenceOutage:
+                    stopped = True
+            check("P4 one-shot executor exception blocks the main request", stopped and not payload.called)
+        else:
+            failed = client.prepare(messages)
+            stopped = False
+            with patch.object(client, "_call_prepared_aggregator") as actor:
+                try:
+                    client.create(_moa_prepared_request=failed)
+                except gate.MoaReferenceOutage:
+                    stopped = True
+            check("P4 executor exception blocks the main request",
+                  stopped and bool(failed.get("_true_moa_outage")) and not actor.called)
     before = report.summary()["reference_telemetry"]
     usage = moa.CanonicalUsage(input_tokens=100, output_tokens=12)
     accounting = moa._RefAccounting(usage)
@@ -127,15 +142,20 @@ def _check_policy_changes(moa: Any, assembly: Any, api: Any, preset_name: str, p
     with patch.object(moa, "_run_references_parallel", side_effect=[
         [(label, "(empty response)", accounting)], [(label, "Good", accounting)],
     ]), patch.object(moa, "call_llm", return_value=SimpleNamespace(choices=[SimpleNamespace(message={"content": "synthesized"})])):
-        assembly._append_moa_context(agent, messages, preset, "probe")
+        if _legacy():
+            assembly._append_moa_context(agent, messages, preset, "probe")
+            delivered = "synthesized" in messages[0]["content"]
+        else:
+            delivered = not client.prepare(messages).get("_true_moa_outage")
     after = report.summary()["reference_telemetry"]
     check("P5 one-shot telemetry includes rejected answers and retries",
-          "synthesized" in messages[0]["content"] and after["calls"] - before["calls"] == 2
+          delivered and after["calls"] - before["calls"] == 2
           and after["total_input_tokens"] - before["total_input_tokens"] == 200 and after["failed"] - before["failed"] == 1)
     state.save({"custom_retries": 1})
     with patch.object(moa.MoAChatCompletions, "_run_fanout", lambda *_args: []):
         check("P6 detached live method invalidates health", not gate.status()["installed"] and not doctor.run_structured()["ok"])
-    check("P7 restored method returns to healthy", gate.status()["installed"] and len(gate.status()["wrapped"]) == 9)
+    check("P7 restored method returns to healthy",
+          gate.status()["installed"] and len(gate.status()["wrapped"]) == gate.status()["total_seams"] == (9 if _legacy() else 8))
 
 
 def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[str, Any]) -> None:
@@ -151,13 +171,14 @@ def _check_presets(moa: Any, assembly: Any, api: Any, name: str, preset: dict[st
     with patch.object(moa, "_run_references_parallel", return_value=[]) as dispatched:
         prepared = moa.MoAChatCompletions(name).prepare(rows)
         agent = SimpleNamespace(_current_turn_id="scoped")
-        assembly._append_moa_context(agent, rows, preset, "probe")
+        if _legacy():
+            assembly._append_moa_context(agent, rows, preset, "probe")
         verdict = gate.handle_moa_fanout_verdict(
             preset_name=name, preset_config=preset, active_slots=preset["reference_models"],
             aggregator=preset["aggregator"], reference_outputs=[{"label": "advisor", "text": "OK"}],
         )
         check("S2 persistent, unnamed one-shot and native verdict paths enforce the same preset",
-              bool(prepared.get("_true_moa_outage")) and bool(agent._true_moa_oneshot.outage)
+              bool(prepared.get("_true_moa_outage")) and (not _legacy() or bool(agent._true_moa_oneshot.outage))
               and not dispatched.called and (verdict or {}).get("action") == "abort")
     rejected = 0
     for selected, changes in (("absent", {"cooldown_s": 1}), (name, {"enabled": False}), (name, {"language": "vi"})):
@@ -319,9 +340,10 @@ def _check_strategic(moa: Any, assembly: Any, api: Any, name: str, preset: dict[
         check("Exit zero alone cannot confirm a release",
               "UNCONFIRMED" in post_guidance and "SHELL_UNVERIFIED" in post_guidance and refs.call_count == 1)
     agent._current_turn_id = "one-shot"
-    with patch.object(moa, "_run_references_parallel", return_value=[(label, data, None)]) as refs:
-        assembly._append_moa_context(agent, rows, preset, rows[0]["content"])
-        check("Strategic one-shot delivers the review once", refs.call_count == 1 and "APPROVE" in rows[0]["content"])
+    if _legacy():
+        with patch.object(moa, "_run_references_parallel", return_value=[(label, data, None)]) as refs:
+            assembly._append_moa_context(agent, rows, preset, rows[0]["content"])
+            check("Strategic one-shot delivers the review once", refs.call_count == 1 and "APPROVE" in rows[0]["content"])
     api.apply_settings_patch({"advisor_budget": 4}, preset=name)
     agent._current_turn_id = "manual"
     client.prepare([question])
@@ -620,7 +642,8 @@ def _check_compatibility(moa: Any) -> None:
             check(f"S5 re-verification rejects incompatible parameters ({label}) before replacing any methods",
                   not result["installed"] and "moa.prepare" in gate.status()["compat_error"]
                   and moa.MoAChatCompletions.prepare is incompatible)
-    check("S6 restoring compatible methods reactivates all nine hooks", gate.install(force=True)["installed"])
+    check("S6 restoring compatible methods reactivates the verified hooks",
+          gate.install(force=True)["installed"] and len(gate.status()["wrapped"]) == gate.status()["total_seams"])
     with patch.object(moa, "call_llm", lambda **kwargs: None):
         info = gate.status()
         check("S7 a missing measurement hook is visible without disabling strict protection",
@@ -649,6 +672,10 @@ def _check_advice_delivery(moa: Any, assembly: Any, api: Any, preset: dict[str, 
 
     agent = SimpleNamespace(provider="custom", _current_turn_id="first")
     rows: list[dict[str, Any]] = [{"role": "user", "content": "probe"}]
+    if not _legacy():
+        moa_agent = SimpleNamespace(provider="moa", _current_turn_id="first")
+        check("D5 a MoA request without prepared advice is blocked", build(moa_agent, rows) == "blocked")
+        return
     result = SimpleNamespace(choices=[SimpleNamespace(message={"content": "offline advice"})])
     with patch.object(moa, "_run_references_parallel", return_value=[("advisor", "ok", None)]), patch.object(moa, "call_llm", return_value=result):
         assembly._append_moa_context(agent, rows, preset, "probe")
@@ -1231,7 +1258,10 @@ def _check_one_shot_outages(moa_loop: Any, turn_assembly: Any, turn_api_req: Any
         "reference_models": [{"provider": "apo", "model": "oneshot-ref", "enabled": True}],
         "aggregator": {"provider": "apo", "model": "oneshot-agg"},
     }
-    turn_assembly._append_moa_context(oneshot_agent, oneshot_msgs, oneshot_cfg, "oneshot probe")
+    if _legacy():
+        turn_assembly._append_moa_context(oneshot_agent, oneshot_msgs, oneshot_cfg, "oneshot probe")
+    else:
+        oneshot_agent.provider = "moa"
     oneshot_halted = False
     try:
         turn_api_req.build_api_request(
@@ -1271,7 +1301,8 @@ def _check_one_shot_outages(moa_loop: Any, turn_assembly: Any, turn_api_req: Any
         "turn_id": "turn-1",
     })
     loop_state = conv_loop._LoopState(**loop_init_kwargs)
-    turn_assembly._append_moa_context(oneshot_agent, oneshot_msgs, oneshot_cfg, "oneshot probe")
+    if _legacy():
+        turn_assembly._append_moa_context(oneshot_agent, oneshot_msgs, oneshot_cfg, "oneshot probe")
     phase_outage = False
     try:
         conv_loop._run_phase(conv_loop.build_api_request, oneshot_agent, loop_state)
@@ -2159,9 +2190,10 @@ def _check_route_changes(moa: Any, assembly: Any, name: str, preset: dict[str, A
             presets[name] = changed
             outcome = client.prepare(rows)
             once = SimpleNamespace(_current_turn_id="oneshot")
-            assembly._append_moa_context(once, [dict(rows[0])], resolve_moa_preset(host["moa"], name), "probe")
+            if _legacy():
+                assembly._append_moa_context(once, [dict(rows[0])], resolve_moa_preset(host["moa"], name), "probe")
             check(f"Invalid preset blocks both request paths before dispatch ({case})",
-                  bool(outcome.get("_true_moa_outage")) and bool(once._true_moa_oneshot.outage)
+                  bool(outcome.get("_true_moa_outage")) and (not _legacy() or bool(once._true_moa_oneshot.outage))
                   and not refs.called and not aggregate.called and not synthesis.called and not doctor.run_structured()["ok"])
         for raw in (ref, json.dumps([ref])):
             presets[name] = dict(preset, reference_models=raw)
@@ -2176,10 +2208,13 @@ def _check_route_changes(moa: Any, assembly: Any, name: str, preset: dict[str, A
             ("disabled", {name: dict(preset, enabled=False)}),
         ):
             host["moa"]["presets"] = altered
-            queued = SimpleNamespace(_current_turn_id="queued")
-            assembly._append_moa_context(queued, [dict(rows[0])], saved, "probe")
-            check(f"Queued selection rejects {case} preset",
-                  bool(queued._true_moa_oneshot.outage) and not refs.called and not synthesis.called)
+            if _legacy():
+                queued = SimpleNamespace(_current_turn_id="queued")
+                assembly._append_moa_context(queued, [dict(rows[0])], saved, "probe")
+                rejected = bool(queued._true_moa_oneshot.outage)
+            else:
+                rejected = bool(gate.routes.one_shot(host, saved).issue)
+            check(f"Queued selection rejects {case} preset", rejected and not refs.called and not synthesis.called)
         host["moa"]["presets"] = presets
         twins = {"first": preset, "second": preset, "other": dict(preset, aggregator=dict(actor, model="other"))}
         duplicate_host = {"moa": {"presets": twins, "default_preset": "other"}}
@@ -2346,7 +2381,13 @@ def _exercise() -> int:
         result = gate.install(force=True)
         check("A1 gate verified against live core", bool(result.get("ok")),
               result.get("error", "") or f"core {result.get('core_version')}")
-        check("A2 every seam wrapped", len(result.get("wrapped", [])) == 9,
+        layout = str(result.get("layout") or "")
+        expected_layout = (os.environ.get("TRUE_MOA_EXPECT_LAYOUT") or "").strip()
+        check("A1b seam layout is a verified one and matches the expected core",
+              layout in {"legacy_9", "modern_8"} and (not expected_layout or layout == expected_layout), layout)
+        seam_total = 9 if layout == "legacy_9" else 8
+        check("A2 every seam wrapped",
+              len(result.get("wrapped", [])) == seam_total == result.get("total_seams") == gate.status()["total_seams"],
               str(result.get("wrapped")))
 
         aux_client = importlib.import_module("agent.auxiliary_client")
@@ -2361,10 +2402,14 @@ def _exercise() -> int:
             ("moa._build_guidance", moa_loop.MoAChatCompletions._build_guidance),
             ("moa._fanout_cache_key", moa_loop.MoAChatCompletions._fanout_cache_key),
             ("moa._trim_messages_for_reference", moa_loop._trim_messages_for_reference),
-            ("moa.aggregate_moa_context", moa_loop.aggregate_moa_context),
             ("assembly.build_api_request", turn_api_req.build_api_request),
             ("aux._try_main_agent_model_fallback", aux_client._try_main_agent_model_fallback),
         ]
+        if layout == "legacy_9":
+            seam_targets.append(("moa.aggregate_moa_context", moa_loop.aggregate_moa_context))
+        else:
+            check("A2c the modern core has none of the legacy one-shot hooks",
+                  not hasattr(moa_loop, "aggregate_moa_context") and not hasattr(turn_assembly, "_append_moa_context"))
         sig_mismatches = []
         for seam_name, seam_fn in seam_targets:
             orig_fn = getattr(seam_fn, "__true_moa_original__", None)
@@ -2442,7 +2487,7 @@ def _exercise() -> int:
         for case, args in cases:
             _run_scenario(moa_loop, case, args)
         restored = gate.uninstall()
-        check("I1 gate removed cleanly", restored.get("ok") and restored.get("restored") == 9,
+        check("I1 gate removed cleanly", restored.get("ok") and restored.get("restored") == seam_total,
               str(restored))
         check("I2 core attributes are the stock ones again",
               getattr(moa_loop.MoAChatCompletions._run_fanout, "__true_moa_original__", None) is None

@@ -161,7 +161,7 @@ const COPY = {
     badgeArmed: 'Armed',
     badgePaused: 'Paused',
     badgeNative: 'native hooks',
-    badgeSeams: (count, total = 9) => `${count}/${total} seams`,
+    badgeSeams: (count, total) => `${count}/${total || '?'} seams`,
     runDoctorBtn: 'Run Health Check',
     reverifyBtn: 'Re-verify Gate',
     saveBtn: 'Save',
@@ -409,7 +409,7 @@ const COPY = {
     badgeArmed: 'Đang bật',
     badgePaused: 'Tạm tắt',
     badgeNative: 'hook chính thức',
-    badgeSeams: (count, total = 9) => `${count}/${total} điểm chặn`,
+    badgeSeams: (count, total) => `${count}/${total || '?'} điểm chặn`,
     runDoctorBtn: 'Kiểm tra sức khỏe',
     reverifyBtn: 'Xác minh lại cổng',
     saveBtn: 'Lưu',
@@ -1109,7 +1109,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
   const seamBadgeText =
     gateStatus.mode === 'native_hooks'
       ? `v${gateStatus.plugin_version} · ${t.badgeNative}`
-      : `v${gateStatus.plugin_version} · ${t.badgeSeams((gateStatus.wrapped || []).length, gateStatus.total_seams || 9)}`
+      : `v${gateStatus.plugin_version} · ${t.badgeSeams((gateStatus.wrapped || []).length, Number(gateStatus.total_seams) || 0)}`
 
   const doctorBadge = !doctor.ok
     ? h(Badge, { variant: 'destructive' }, t.verdictIssues)
