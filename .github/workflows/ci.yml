@@ -51,8 +51,13 @@ jobs:
         hermes:
           - version: '0.23.2'
             ref: ae2a81ccc00e9b7c06301523e5bb09608397149c
+            layout: legacy_9
           - version: '1.0.3'
             ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+            layout: legacy_9
+          - version: '1.0.5'
+            ref: e84079c39520fd83a678a41cbeaab2c01dc4c114
+            layout: modern_8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,6 +80,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-core
           HERMES_DISABLE_LAZY_INSTALLS: '1'
+          TRUE_MOA_EXPECT_LAYOUT: ${{ matrix.hermes.layout }}
         run: |
           hermes-core/.venv/bin/python selftest.py
           hermes-core/.venv/bin/python tests/http_acceptance.py
@@ -90,7 +96,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+          ref: e84079c39520fd83a678a41cbeaab2c01dc4c114
           persist-credentials: false
       - name: Install Electron libraries
         run: |
@@ -117,6 +123,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
           HERMES_TEST_PYTHON: ${{ steps.pm.outputs.python-path }}
+          TRUE_MOA_EXPECT_LAYOUT: modern_8
         run: |
           "$HERMES_TEST_PYTHON" tests/soak.py
           "$HERMES_TEST_PYTHON" tests/soak.py --strategic
