@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import math
+import time
 from typing import Any
 
 import tomllib
 
-from . import decisions, gate, i18n, report, routes, state
+from . import decisions, gate, i18n, report, routes, runtime, state
+
+# Coalesce overlapping UI refreshes only. Request dispatch always resolves its own routes.
+_STATUS_REUSE_S = 3.0
+_last_status: tuple[bytes, float, dict[str, Any]] | None = None
 
 
 def _load_hermes_config() -> dict[str, Any]:
@@ -35,7 +41,7 @@ def _load_hermes_config() -> dict[str, Any]:
     return {}
 
 
-def _check_slot_credentials(slot: dict[str, Any]) -> str | None:
+def _check_slot_credentials(slot: dict[str, Any], missing: list[str]) -> str | None:
     provider = str(slot.get("provider") or "").strip()
     model = str(slot.get("model") or "").strip()
     if not provider or not model:
@@ -50,6 +56,9 @@ def _check_slot_credentials(slot: dict[str, Any]) -> str | None:
         if (not api_key or api_key == "no-key-required") and not is_local:
             return f"credential for '{provider}:{model}' resolved to empty/placeholder"
     except Exception as exc:
+        if getattr(exc, "code", None) == "invalid_provider":
+            missing.append(provider)
+            return None
         return f"provider '{provider}' resolution error ({type(exc).__name__})"
     return None
 
@@ -59,8 +68,7 @@ def active_preset(config: dict[str, Any], selected: str = "") -> tuple[str, dict
     return current.name, current.values
 
 
-def validate_backups(spec: str, lang: str, selected: str = "") -> None:
-    _, preset = active_preset(_load_hermes_config(), selected)
+def _validate_backups(spec: str, lang: str, preset: dict[str, Any]) -> None:
     aggregator = preset.get("aggregator") or {}
     chain = state.parse_reference_model_chain(spec)
     if not chain:
@@ -73,6 +81,35 @@ def validate_backups(spec: str, lang: str, selected: str = "") -> None:
         if identity in occupied or model["provider"].lower() == "moa":
             raise ValueError(i18n.msg("fb_conflict", lang=lang))
         occupied.add(identity)
+
+
+def validate_backup_settings(config: dict[str, Any], changes: dict[str, Any], selected: str = "") -> None:
+    toggle = "enable_secondary_fallback"
+    models = "secondary_reference_model"
+    host = _load_hermes_config()
+    lang = config["language"]
+    if selected:
+        if config[toggle] or changes.get(models):
+            _validate_backups(config[models], lang, active_preset(host, selected)[1])
+        return
+    if config[toggle] or changes.get(models):
+        _validate_backups(config[models], lang, {})
+    fields = state.BACKUP_FIELDS.intersection(changes)
+    presets = (host.get("moa") or {}).get("presets") or {active_preset(host)[0]: {}}
+    for name in presets:
+        overrides = state.overrides_for(name, config)
+        if fields.issubset(overrides):
+            continue
+        effective = state.for_preset(name, config)
+        if not effective[toggle] and (models in overrides or not changes.get(models)):
+            continue
+        chain = effective[models]
+        if not state.parse_reference_model_chain(chain):
+            raise ValueError(i18n.msg("fb_inherited_empty", lang=lang, preset=name))
+        try:
+            _validate_backups(chain, lang, active_preset(host, name)[1])
+        except ValueError as exc:
+            raise ValueError(f"{name} · {exc}") from exc
 
 
 def _seconds(value: Any, default: float = 0) -> float:
@@ -148,29 +185,80 @@ def _routing_conflicts(
     return errors, warnings
 
 
+def _capabilities(cfg: dict[str, Any], count: int, worker: bool, lang: str) -> dict[str, Any]:
+    budget = cfg["advisor_budget"]
+    simulation = cfg["simulate_advisor"]
+    before = cfg["review_before_release"]
+    after = cfg["review_after_release"]
+    release_enabled = bool(before or after)
+    minimum = count * (int(before) + int(after)) if release_enabled else count
+    consult = worker and not simulation and budget >= count > 0
+    checkpoints = consult and budget >= minimum
+    release = checkpoints and before
+    key = "simulation" if simulation else "worker" if not consult else "limited" if (release_enabled and not checkpoints) else "ready"
+    on = i18n.msg("state_on", lang=lang)
+    off = i18n.msg("state_off", lang=lang)
+    if release_enabled:
+        detail = i18n.msg("capabilities", lang=lang, worker=on if worker else off, consult=on if consult else off,
+                          before=on if release else off, after=on if checkpoints and after else off, budget=budget, minimum=minimum)
+    else:
+        detail = i18n.msg("capabilities_core", lang=lang, worker=on if worker else off, consult=on if consult else off,
+                          release=off, budget=budget)
+    return {"worker": worker, "consult": consult, "release": release, "post": checkpoints and after,
+            "minimum": minimum, "label": i18n.msg("cap_" + key, lang=lang), "detail": detail, "limited": key != "ready"}
+
+
 @decisions.resolution_scope()
 def run_structured(
     lang: str | None = None, *, config: dict[str, Any] | None = None,
     status: dict[str, Any] | None = None, telemetry: dict[str, Any] | None = None,
-    host_config: dict[str, Any] | None = None, selected: str = "",
+    host_config: dict[str, Any] | None = None, selected: str = "", compact: bool = False,
 ) -> dict[str, Any]:
     """Return structured health checks and formatted text in English or Vietnamese."""
+    global _last_status
     hermes_cfg = _load_hermes_config() if host_config is None else host_config
     selection = routes.selected(hermes_cfg, selected)
     preset_name, preset = selection.name, selection.values
-    cfg = state.for_preset(preset_name, config)
+    base = state.load(host_config=hermes_cfg) if config is None else config
+    cfg = state.for_preset(preset_name, base)
     target_lang = state.normalize_language(lang) if lang is not None else i18n.active_language(cfg)
     issues: list[str] = []
     warnings: list[str] = []
     checks: list[dict[str, str]] = []
 
     def add_check(check_id: str, level: str, col_name: str, detail: str) -> None:
-        checks.append({"id": check_id, "level": level, "name": col_name, "detail": detail})
+        if not compact:
+            checks.append({"id": check_id, "level": level, "name": col_name, "detail": detail})
 
-    info = gate.status(cfg) if status is None else status
+    info = gate.status(cfg, host_config=hermes_cfg, advisors=len(selection.advisors), base_config=base, selected_preset=selected) if status is None else status
+    if telemetry is None:
+        telemetry = report.health_metrics() if compact else report.summary()
+    tel = telemetry.get("reference_telemetry") or {}
+    tel_calls = int(tel.get("calls") or 0)
+    relay_misses = int((tel.get("miss_reasons") or {}).get("miss_provider_relay") or 0)
+    avg_out = tel.get("avg_measured_output_tokens", tel.get("avg_output_tokens"))
+    samples = tel.get("output_calls", tel_calls)
     mode = info.get("mode", "in_process")
+    native_compat = gate.native_compatibility(base, selected_preset=selected, native_active=(mode == "native_hooks"))
+    inputs = (runtime.profile_key(), hermes_cfg, preset_name, base, cfg, target_lang, info, native_compat, tel_calls, relay_misses, avg_out, samples)
+    fingerprint = hashlib.sha256(repr(inputs).encode("utf-8", "replace")).digest()
+    recent = _last_status
+    if compact and recent and recent[0] == fingerprint and time.monotonic() < recent[1]:
+        return dict(recent[2])
+    if mode == "native_hooks":
+        if cfg["advisor_mode"] == "strategic":
+            issues.append(i18n.msg("strategic_native", lang=target_lang))
+            add_check("advisor_mode", "fail", "Strategic Advisor", issues[-1])
+        elif not selected and native_compat["strategic_overrides"]:
+            detail = i18n.msg("strategic_native_presets", lang=target_lang, presets=", ".join(native_compat["strategic_overrides"]))
+            issues.append(detail)
+            add_check("advisor_mode", "fail", "Strategic Advisor", detail)
+        elif not selected and native_compat["strategic_default"]:
+            issues.append(i18n.msg("strategic_native", lang=target_lang))
+            add_check("advisor_mode", "fail", "Strategic Advisor", issues[-1])
     total_seams = int(info.get("total_seams") or len(gate._TARGETS))
-    if info["installed"]:
+    gate_installed = bool(info["installed"]) and not (mode == "native_hooks" and native_compat["hooks_missing"])
+    if gate_installed:
         seam_desc = (
             i18n.msg("status_mode_native", lang=target_lang)
             if mode == "native_hooks"
@@ -184,7 +272,7 @@ def run_structured(
             i18n.msg("doctor_gate_ok", lang=target_lang, plugin_version=info["plugin_version"], core_version=info["core_version"], seam_desc=seam_desc),
         )
     else:
-        err = info.get("compat_error") or "gate not installed"
+        err = "; ".join(native_compat["hooks_missing"]) if (mode == "native_hooks" and native_compat["hooks_missing"]) else (info.get("compat_error") or "gate not installed")
         issues.append(f"gate inactive: {err}")
         add_check("gate", "fail", "gate", i18n.msg("doctor_changed", lang=target_lang, names=err))
 
@@ -237,13 +325,18 @@ def run_structured(
 
     aggregator = preset.get("aggregator") or {}
     refs = selection.advisors
+    missing_providers: list[str] = []
     if selection.issue:
         key = "doctor_preset_zero" if selection.issue == "insufficient_advisors" else selection.issue
         issues.append(i18n.msg(key, lang=target_lang, preset=preset_name))
         add_check("moa_preset", "fail", "moa preset", issues[-1])
     else:
-        cred_problems = [p for s in ([aggregator, *refs] if aggregator else refs) if (p := _check_slot_credentials(s))]
-        if cred_problems:
+        cred_problems = [p for s in [aggregator, *refs] if (p := _check_slot_credentials(s, missing_providers))]
+        if missing_providers:
+            detail = i18n.msg("provider_unavailable", lang=target_lang, providers=", ".join(dict.fromkeys(missing_providers)))
+            issues.append(detail)
+            add_check("moa_preset", "fail", "moa preset", detail)
+        elif cred_problems:
             warnings.extend(cred_problems)
             add_check("moa_preset", "warn", "moa preset", i18n.msg("doctor_preset_warn", lang=target_lang, preset=preset_name, count=len(refs), problems="; ".join(cred_problems)))
         else:
@@ -267,8 +360,13 @@ def run_structured(
             issues.append(i18n.msg("doctor_fix_backup", lang=target_lang))
             add_check("fallback", "fail", "fallback", issues[-1])
         else:
-            sec_probs = [p for s in valid_chain if (p := _check_slot_credentials(s))]
-            if sec_probs:
+            missing_backups: list[str] = []
+            sec_probs = [p for s in valid_chain if (p := _check_slot_credentials(s, missing_backups))]
+            if missing_backups:
+                detail = i18n.msg("provider_unavailable", lang=target_lang, providers=", ".join(dict.fromkeys(missing_backups)))
+                issues.append(detail)
+                add_check("fallback", "fail", "fallback", detail)
+            elif sec_probs:
                 warnings.extend(sec_probs)
                 add_check("fallback", "warn", "fallback", i18n.msg("doctor_fb_warn", lang=target_lang, count=len(valid_chain), problems="; ".join(sec_probs)))
             else:
@@ -278,22 +376,31 @@ def run_structured(
         add_check("fallback", "ok", "fallback", i18n.msg("doctor_fb_off", lang=target_lang))
 
     ladder = info["ladder"]
-    budget = float(cfg.get("max_wait_budget_s") or 0.0)
     total_sleep = sum(ladder)
     agent = hermes_cfg.get("agent")
     liveness = agent.get("turn_liveness") if isinstance(agent, dict) else None
     timeout = _seconds(liveness.get("timeout_s"), 600) if isinstance(liveness, dict) else 600
-    waits = min([total_sleep] + [n for n in (budget, cfg.get("max_elapsed_s", 0)) if n > 0])
+    strategic = cfg["advisor_mode"] == "strategic"
+    previews = decisions.retry_previews(cfg, ladder, len(refs))
+    preview = previews["preview"]
+    waits = preview["total_sleep_s"]
     ladder_notes = []
-    if ladder and 0 < budget < ladder[0]:
-        ladder_notes.append(i18n.msg("doctor_ladder_warn", lang=target_lang, budget=budget, first=ladder[0]))
+    if preview["limited_by"] or waits < total_sleep:
+        reason = {"elapsed": "preview_elapsed", "calls": "preview_calls"}.get(preview["limited_by"], "preview_wait")
+        ladder_notes.append(i18n.msg(reason, lang=target_lang, attempts=preview["attempts"], wait=waits))
     if timeout and waits >= timeout:
         ladder_notes.append(i18n.msg("doctor_budget", lang=target_lang, wait=waits, timeout=timeout))
-    if cfg["enable_secondary_fallback"] and cfg["fallback_trigger_attempts"] >= len(ladder) + 1:
-        ladder_notes.append(i18n.msg("doctor_unreachable", lang=target_lang, threshold=cfg["fallback_trigger_attempts"], attempts=len(ladder) + 1))
+    limit = preview["attempts"]
+    if cfg["enable_secondary_fallback"] and cfg["fallback_trigger_attempts"] >= limit:
+        ladder_notes.append(i18n.msg("doctor_unreachable", lang=target_lang, threshold=cfg["fallback_trigger_attempts"], attempts=limit))
     warnings.extend(ladder_notes)
     normal = i18n.msg("doctor_ladder_ok", lang=target_lang, attempts=len(ladder) + 1, total_sleep=total_sleep, hb_note="")
-    add_check("ladder", "warn" if ladder_notes else "ok", "ladder", " ".join(ladder_notes) or normal)
+    detail = " ".join(ladder_notes) or normal
+    if not strategic:
+        detail = i18n.msg("classic_preview", lang=target_lang, configured=len(ladder) + 1, attempts=limit, wait=waits)
+        if ladder_notes:
+            detail += " " + " ".join(ladder_notes)
+    add_check("ladder", "warn" if ladder_notes else "ok", "ladder", detail)
 
     quorum = int(cfg.get("min_healthy_references") or 0)
     conflict = decisions.invalid_preset(cfg, refs, aggregator) if preset else ""
@@ -304,14 +411,10 @@ def run_structured(
     else:
         add_check("quorum", "ok", "quorum", i18n.msg("doctor_quorum_all", lang=target_lang) if quorum <= 0 else i18n.msg("doctor_quorum_min", lang=target_lang, count=quorum))
 
-    summary_data = report.summary() if telemetry is None else telemetry
-    tel = summary_data.get("reference_telemetry") or {}
-    tel_calls = int(tel.get("calls") or 0)
-    miss_reasons = tel.get("miss_reasons") or {}
     cache_warnings: list[str] = []
     caching = hermes_cfg.get("prompt_caching")
     ttl = str(caching.get("cache_ttl") if isinstance(caching, dict) else caching).lower()
-    gap = cfg["adaptive_cache_keepalive_s"] if cfg["adaptive_fanout"] else 0
+    gap = cfg["adaptive_cache_keepalive_s"] if not strategic and cfg["adaptive_fanout"] else 0
     ttl_seconds = {"5m": 300, "1h": 3600}.get(ttl)
     if gap and ttl in {"off", "false", "disabled", "0"}:
         cache_warnings.append(i18n.msg("doctor_cache_disabled", lang=target_lang))
@@ -319,13 +422,11 @@ def run_structured(
         cache_warnings.append(i18n.msg("doctor_cache_gap", lang=target_lang, gap=gap, ttl=ttl_seconds))
     if info.get("monitor_missing"):
         cache_warnings.append(i18n.msg("doctor_changed", lang=target_lang, names=", ".join(info["monitor_missing"])))
-    if str(preset.get("fanout") or "").strip().lower() == "per_iteration" and not cfg.get("adaptive_fanout"):
+    if not strategic and str(preset.get("fanout") or "").strip().lower() == "per_iteration" and not cfg.get("adaptive_fanout"):
         cache_warnings.append(i18n.msg("doctor_warn_per_iter", lang=target_lang))
-    relay_misses = int(miss_reasons.get("miss_provider_relay") or 0)
     if relay_misses > 0:
         cache_warnings.append(i18n.msg("doctor_warn_relay", lang=target_lang, count=relay_misses))
-    avg_out = int(tel.get("avg_output_tokens") or 0)
-    if tel_calls >= 3 and avg_out >= 4000 and not cfg.get("concise_advisory"):
+    if samples >= 3 and avg_out is not None and avg_out >= 4000 and not cfg.get("concise_advisory"):
         cache_warnings.append(i18n.msg("doctor_warn_verbose", lang=target_lang, avg_out=avg_out))
     if mode == "native_hooks" and info.get("opt_seams_degraded") and (
         cfg.get("adaptive_fanout") or cfg.get("chunked_context_trim", True) or cfg.get("concise_advisory")
@@ -333,6 +434,27 @@ def run_structured(
         cache_warnings.append(
             i18n.msg("doctor_warn_opt_degraded", lang=target_lang, error=info.get("opt_seams_error") or "unavailable")
         )
+
+    chip: dict[str, Any] = {
+        "enabled": bool(cfg["enabled"]), "language": target_lang, "installed": gate_installed,
+        "ready": not issues and bool(gate_installed and cfg["enabled"]),
+        "has_warnings": bool(warnings or cache_warnings),
+    }
+    if strategic:
+        capabilities = _capabilities(cfg, len(refs), chip["ready"], target_lang)
+        capabilities["detail"] += "."
+        for key, schedule in previews.items():
+            caption = "preview_consult" if key == "preview" else "preview_release"
+            capabilities["detail"] += " " + i18n.msg(caption, lang=target_lang, attempts=schedule["attempts"], wait=schedule["total_sleep_s"])
+        chip["capabilities"] = capabilities
+        if capabilities["limited"]:
+            chip.update(ready=False, has_warnings=True)
+            warnings.append(capabilities["detail"])
+        add_check("capabilities", "warn" if capabilities["limited"] else "ok", capabilities["label"], capabilities["detail"])
+    if not selected:
+        _last_status = fingerprint, time.monotonic() + _STATUS_REUSE_S, chip
+    if compact:
+        return dict(chip)
 
     on_tag = i18n.msg("state_on", lang=target_lang)
     off_tag = i18n.msg("state_off", lang=target_lang)
@@ -345,10 +467,13 @@ def run_structured(
         empty=on_tag if cfg.get("guard_empty_responses", True) else off_tag,
     )
     tel_note = (
-        i18n.msg("doctor_cache_measured", lang=target_lang, calls=tel_calls, hit_pct=float(tel.get("cache_hit_pct") or 0.0), avg_out=avg_out)
+        i18n.msg("doctor_cache_measured", lang=target_lang, calls=tel_calls, hit_pct=float(tel.get("cache_hit_pct") or 0.0),
+                 avg_out=avg_out if avg_out is not None else "—")
         if tel_calls > 0
         else i18n.msg("doctor_cache_no_data", lang=target_lang)
     )
+    if tel.get("uncertain_usage_calls"):
+        tel_note += " · " + i18n.msg("legacy_usage", lang=target_lang, count=tel["uncertain_usage_calls"])
     if cache_warnings:
         warnings.extend(cache_warnings)
         detail = "; ".join(cache_warnings)
@@ -371,15 +496,18 @@ def run_structured(
     lines = [title, *[f"  {badge_map[c['level']]} {c['name']:<13} {c['detail']}" for c in checks], verdict_line]
     return {
         "ok": ok,
-        "has_warnings": bool(warnings),
+        "has_warnings": chip["has_warnings"],
         "title": title,
         "verdict": verdict_line,
         "checks": checks,
         "preset": preset_name,
         "advisors": len(refs),
         "required": decisions._required_healthy_count(cfg, len(refs)),
-        "attempts": info["ladder_attempts"],
-        "ready": bool(ok and info["installed"] and cfg["enabled"]),
+        "configured_attempts": len(ladder) + 1,
+        "attempts": limit,
+        **previews,
+        "capabilities": chip.get("capabilities"),
+        "ready": chip["ready"],
         "issues": issues,
         "warnings": warnings,
         "text": "\n".join(lines),

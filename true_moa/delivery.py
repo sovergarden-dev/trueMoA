@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import optimize, report, routes, state
+from . import checkpoints, optimize, report, review, routes, state, strategic
 from .decisions import MoaReferenceOutage, _policy, _required_healthy_count
 from .fanout import _run_gated_fanout
 from .runtime import MOA_MODULE
@@ -163,6 +163,18 @@ def _wrap_aggregate_moa_context(original: Callable[..., Any]) -> Callable[..., A
         if direct.issue:
             raise MoaReferenceOutage((direct.issue,), 0, 0)
         enabled_slots = direct.advisors
+        if config["advisor_mode"] == "strategic":
+            if receipt is None or receipt.request is None:
+                raise MoaReferenceOutage(("policy_changed",), 0, 0)
+            try:
+                turn = strategic.bind(receipt.request, config, agent, agent, api_messages, explicit=True)
+                strategic.check_explicit(turn)
+            except MoaReferenceOutage as exc:
+                receipt.outage = {"labels": list(exc.labels), "attempts": exc.attempts}
+                raise
+            guidance = f"{_CONTEXT_HEADER}— Strategic Advisor]\n{strategic.worker_guidance(turn)}"
+            receipt.record(guidance)
+            return guidance
         ref_msgs = moa_loop._reference_messages(api_messages)
 
         def _record_oneshot_outage(outage: dict[str, Any]) -> None:
@@ -329,7 +341,8 @@ def _wrap_prepare(original: Callable[..., Any]) -> Callable[..., Any]:
     return prepare
 
 
-def _verify_prepared(prepared: dict[str, Any], agent: Any = None, preset_name: str = "") -> None:
+def _verify_prepared(prepared: dict[str, Any], agent: Any = None, preset_name: str = "", owner: Any = None,
+                     *, api_messages: list[dict[str, Any]] | None = None) -> None:
     if prepared.get("_true_moa_interrupted"):
         raise InterruptedError("MoA reference retry interrupted by user")
     outage = prepared.get("_true_moa_outage")
@@ -341,17 +354,33 @@ def _verify_prepared(prepared: dict[str, Any], agent: Any = None, preset_name: s
             raise MoaReferenceOutage(("policy_changed",), 0, 0)
         host = routes.host_config()
         current = routes.selected(host, name)
-        request = routes.Request.capture(host, current, state.for_preset(name), agent)
+        config = state.for_preset(name)
+        request = routes.Request.capture(host, current, config, agent)
         previous_turn = prepared.get("_true_moa_turn")
+        turn_mismatch = previous_turn != request.turn and not (
+            config["advisor_mode"] == "strategic" and previous_turn == "" and bool(prepared.get("_true_moa_identity"))
+        )
         if (request.seal() != prepared.get("_true_moa_seal")
-                or (previous_turn and request.turn and previous_turn != request.turn)
+                or prepared.get("_true_moa_session_id") != str(getattr(agent, "session_id", "") or "")
+                or (config["advisor_mode"] == "classic" and (not prepared.get("_true_moa_classic")
+                    or prepared["_true_moa_classic"] != strategic.classic_identity(agent, owner)))
+                or turn_mismatch
                 or prepared.get("aggregator") != current.values["aggregator"]):
             raise MoaReferenceOutage(("policy_changed",), 0, 0)
         messages = prepared.get("messages")
         guidance = prepared.get("guidance")
+        if config["advisor_mode"] == "strategic" and prepared.get("_true_moa_review_digest") != review.digest(guidance):
+            raise MoaReferenceOutage(("missing_guidance",), 0, 0)
         moa_loop = importlib.import_module(MOA_MODULE)
-        if not messages or not guidance or moa_loop.peel_reference_guidance(messages, guidance) is messages:
+        body = moa_loop.peel_reference_guidance(messages, guidance)
+        if not messages or not guidance or body is messages:
             raise MoaReferenceOutage(("missing_guidance",), 0, 0.0)
+        if config["advisor_mode"] == "strategic":
+            if checkpoints.missing():
+                raise MoaReferenceOutage(("inactive_gate",), 0, 0)
+            if api_messages is not None and api_messages is not messages:
+                body = moa_loop.peel_reference_guidance(api_messages, guidance)
+            strategic.refresh_guidance(prepared, agent, owner, moa_loop, body)
 
 
 def _wrap_create(original: Callable[..., Any]) -> Callable[..., Any]:
@@ -359,23 +388,40 @@ def _wrap_create(original: Callable[..., Any]) -> Callable[..., Any]:
         prepared = api_kwargs.get("_moa_prepared_request")
         agent = getattr(self, "_agent", None)
         if isinstance(prepared, dict):
-            _verify_prepared(prepared, agent, self.preset_name)
+            prepared = dict(prepared)
+            _verify_prepared(prepared, agent, self.preset_name, self)
+            api_kwargs["_moa_prepared_request"] = prepared
             return original(self, **api_kwargs)
         config = state.for_preset(self.preset_name)
+        if config["advisor_mode"] == "classic" or not config["enabled"]:
+            self._true_moa_classic = strategic.classic(agent, self)
         if not config["enabled"]:
             return original(self, **api_kwargs)
         host = routes.host_config()
         preset = routes.selected(host, self.preset_name)
+        explicit = getattr(agent, "model", None)
+        if isinstance(explicit, routes.ExplicitPreset):
+            explicit.verify(preset)
         request = routes.Request.capture(host, preset, config, agent)
         token = routes.pending.set(request)
         try:
-            result = original(self, **{**api_kwargs, "_moa_prepare_only": True})
+            if config["advisor_mode"] == "strategic":
+                result = strategic.prepare(self, request, config, api_kwargs)
+            else:
+                errors = optimize.current_tool_errors(api_kwargs.get("messages") or []) if config["adaptive_fanout"] else None
+                original_errors = optimize.source_errors.set(errors)
+                try:
+                    result = original(self, **{**api_kwargs, "_moa_prepare_only": True})
+                finally:
+                    optimize.source_errors.reset(original_errors)
         finally:
             routes.pending.reset(token)
         prepared = dict(result, _true_moa_preset=preset.name, _true_moa_seal=request.seal(), _true_moa_turn=request.turn)
+        if config["advisor_mode"] == "classic":
+            prepared.update(_true_moa_classic=self._true_moa_classic, _true_moa_session_id=str(getattr(agent, "session_id", "") or ""))
         if api_kwargs.get("_moa_prepare_only"):
             return prepared
-        _verify_prepared(prepared, agent, self.preset_name)
+        _verify_prepared(prepared, agent, self.preset_name, self)
         return original(self, **{**api_kwargs, "_moa_prepared_request": prepared})
 
     return create

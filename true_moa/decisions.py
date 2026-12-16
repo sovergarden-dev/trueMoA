@@ -58,6 +58,7 @@ class MoaReferenceOutage(RuntimeError):
         names = ", ".join(i18n.msg(label, lang=lang) if label in {
             "insufficient_advisors", "duplicate_advisors", "aggregator_collision", "invalid_route", "policy_changed",
             "missing_guidance", "inactive_gate", "advisor_batch", "elapsed_budget", "context_limit", "cooldown",
+            "review_capacity", "review_budget", "review_invalid", "review_unavailable",
         } else label for label in labels) or "unknown"
         ladder_desc = ""
         if budget_capped:
@@ -173,7 +174,7 @@ def _required_healthy_count(config: dict[str, Any], total_slots: int) -> int:
 
 
 def blocks_collision(config: dict[str, Any], first: str, second: str) -> bool:
-    return (first, second) != ("aggregator", "advisor") or bool(config["block_aggregator_fallback"])
+    return config.get("advisor_mode") == "strategic" or (first, second) != ("aggregator", "advisor") or bool(config["block_aggregator_fallback"])
 
 
 def invalid_preset(
@@ -191,10 +192,13 @@ def invalid_preset(
 
 
 def _policy(config: dict[str, Any]) -> tuple[Any, ...]:
-    return (runtime.profile_key(), *(config.get(key) for key in (
+    return (runtime.profile_key(), tuple(state.effective_ladder(config)), *(config.get(key) for key in (
+        "sync_hermes_retries", "custom_retries", "max_elapsed_s", "max_wait_budget_s",
+        "cooldown_s", "fallback_trigger_attempts", "fallback_sticky_s",
         "enabled", "min_healthy_references", "block_aggregator_fallback", "guard_empty_responses",
         "enable_secondary_fallback", "secondary_reference_model", "adaptive_fanout",
-        "chunked_context_trim", "concise_advisory",
+        "adaptive_max_interval", "adaptive_cache_keepalive_s", "chunked_context_trim", "concise_advisory",
+        "advisor_mode", "advisor_budget", "simulate_advisor", "review_decisions", "review_before_release", "review_after_release",
     )))
 
 
@@ -214,6 +218,60 @@ def _classify_reference_output(
         report.event("empty_response_rejected", preset=preset_name, label=label)
         return True, True
     return False, False
+
+
+def _retry_wait(
+    scheduled: float, retry_after: float, waited: float, wait_cap: float, remaining: float | None,
+) -> tuple[float, str]:
+    if wait_cap > 0 and waited >= wait_cap:
+        return 0.0, "wait"
+    if wait_cap > 0:
+        scheduled = min(scheduled, wait_cap - waited)
+    delay = max(scheduled, retry_after)
+    if remaining is not None and delay >= remaining:
+        return delay, "elapsed"
+    if wait_cap > 0 and delay > wait_cap - waited:
+        return delay, "wait"
+    return delay, ""
+
+
+def checkpoint_timeout(elapsed: float) -> float:
+    return min(elapsed or 20, 20)
+
+
+def retry_preview(config: dict[str, Any], ladder: list[float], advisors: int = 1, *, before_release: bool = False) -> dict[str, Any]:
+    """Immediate transient failures, zero request time, no switches or Retry-After."""
+    elapsed = float(config.get("max_elapsed_s") or 0)
+    wait_cap = float(config.get("max_wait_budget_s") or 0)
+    waits: list[float] = []
+    spent = 0.0
+    reason = ""
+    attempts = len(ladder) + 1
+    if config.get("advisor_mode") == "strategic":
+        if before_release:
+            elapsed = checkpoint_timeout(elapsed)
+        reserved = advisors if before_release and config["review_after_release"] else 0
+        attempts = (config["advisor_budget"] - reserved) // max(advisors, 1)
+        if attempts <= 0 or config["simulate_advisor"] or not advisors:
+            return {"attempts": 0, "waits": [], "total_sleep_s": 0.0, "limited_by": "calls"}
+    for step in ladder:
+        if len(waits) + 1 >= attempts:
+            reason = "calls"
+            break
+        remaining = elapsed - spent if elapsed > 0 else None
+        delay, reason = _retry_wait(step, 0.0, spent, wait_cap, remaining)
+        if reason:
+            break
+        waits.append(delay)
+        spent += delay
+    return {"attempts": len(waits) + 1, "waits": waits, "total_sleep_s": spent, "limited_by": reason}
+
+
+def retry_previews(config: dict[str, Any], ladder: list[float], advisors: int) -> dict[str, Any]:
+    previews = {"preview": retry_preview(config, ladder, advisors)}
+    if config.get("advisor_mode") == "strategic" and config["review_before_release"]:
+        previews["release_preview"] = retry_preview(config, ladder, advisors, before_release=True)
+    return previews
 
 
 class _FanoutDecisionState:
@@ -264,18 +322,21 @@ class _FanoutDecisionState:
         self.failed_identities: set[tuple[str, str]] = set()
         self.waited_s = 0.0
 
-        if self.enable_fallback and self.sticky_ttl_s > 0.0 and self.secondary_chain:
-            chain_ids = {_slot_identity(cand) for cand in self.secondary_chain}
+        self.pin_scope = (runtime.profile_key(), preset_name)
+        chain = {_slot_identity(cand): cand for cand in self.secondary_chain}
+        self.pin_policy = (self.sticky_ttl_s, tuple(chain))
+        if self.sticky_ttl_s > 0.0 and chain:
             agg_id = _slot_identity(aggregator) if (aggregator and aggregator.get("provider")) else None
             occupied = {_slot_identity(s) for s in self.slots}
             for idx, prim_slot in enumerate(self.slots):
                 prim_id = _slot_identity(prim_slot)
-                pinned = optimize.STICKY_FALLBACK_TRACKER.get(prim_id)
+                pinned = optimize.STICKY_FALLBACK_TRACKER.get((*self.pin_scope, *prim_id), policy=self.pin_policy)
                 if pinned is None:
                     continue
                 pinned_id = _slot_identity(pinned)
-                if pinned_id not in chain_ids or (agg_id is not None and pinned_id == agg_id) or pinned_id in (occupied - {prim_id}):
+                if pinned_id not in chain or pinned_id == agg_id or pinned_id in (occupied - {prim_id}):
                     continue
+                pinned = chain[pinned_id]
                 if apply_sticky_initial:
                     prim_lbl = self.slot_label_fn(prim_slot)
                     sec_lbl = self.slot_label_fn(pinned)
@@ -291,6 +352,8 @@ class _FanoutDecisionState:
                     )
                 else:
                     self.deferred_sticky_by_slot[idx] = (prim_id, dict(pinned))
+        else:
+            optimize.STICKY_FALLBACK_TRACKER.clear_scope(self.pin_scope)
 
     def _pin_warm_backups(self) -> None:
         if not (self.enable_fallback and self.sticky_ttl_s > 0.0):
@@ -301,7 +364,8 @@ class _FanoutDecisionState:
             prim_id = _slot_identity(self.primary_slots[idx])
             cur_id = _slot_identity(self.slots[idx])
             if cur_id != prim_id:
-                optimize.STICKY_FALLBACK_TRACKER.pin(prim_id, self.slots[idx], ttl_s=self.sticky_ttl_s)
+                optimize.STICKY_FALLBACK_TRACKER.pin((*self.pin_scope, *prim_id), self.slots[idx],
+                                                   ttl_s=self.sticky_ttl_s, policy=self.pin_policy)
 
     def reset_for_full_retry(self) -> list[dict[str, Any]]:
         """Drop batch-cached healthy items when Hermes retries with ``merge_healthy=False``."""
@@ -355,7 +419,7 @@ class _FanoutDecisionState:
                 self.last_failed_by_slot.pop(slot_idx, None)
                 deferred_pin = self.deferred_sticky_by_slot.pop(slot_idx, None)
                 if deferred_pin is not None:
-                    optimize.STICKY_FALLBACK_TRACKER.invalidate(deferred_pin[0])
+                    optimize.STICKY_FALLBACK_TRACKER.invalidate((*self.pin_scope, *deferred_pin[0]))
         non_retryable_slots.update(forbidden & self.pending_forbidden)
         self.pending_forbidden = forbidden
         return still_pending, failed_labels, non_retryable_slots
@@ -367,7 +431,7 @@ class _FanoutDecisionState:
             if sticky_info is None:
                 continue
             prim_id, prim_lbl = sticky_info
-            optimize.STICKY_FALLBACK_TRACKER.invalidate(prim_id)
+            optimize.STICKY_FALLBACK_TRACKER.invalidate((*self.pin_scope, *prim_id))
             self.fallback_activated = True
             if prim_lbl not in self.switched_from:
                 self.switched_from.append(prim_lbl)
@@ -396,7 +460,7 @@ class _FanoutDecisionState:
             pinned_id = _slot_identity(pinned_slot)
             target_old_id = _slot_identity(self.slots[target_idx])
             if pinned_id in self.failed_identities or pinned_id in (occupied - {target_old_id}):
-                optimize.STICKY_FALLBACK_TRACKER.invalidate(prim_id)
+                optimize.STICKY_FALLBACK_TRACKER.invalidate((*self.pin_scope, *prim_id))
                 continue
             prim_lbl = self.slot_label_fn(self.primary_slots[target_idx])
             sec_lbl = self.slot_label_fn(pinned_slot)
@@ -491,8 +555,10 @@ class _FanoutDecisionState:
         *,
         attempt_num: int,
         retry_delays: dict[int, float] | None = None,
+        remaining_calls: int | None = None,
     ) -> dict[str, Any]:
-        if self.deadline is not None and time.monotonic() >= self.deadline:
+        expired = self.deadline is not None and time.monotonic() >= self.deadline
+        if expired and remaining_calls is None:
             return {"action": "abort", "failed": ["elapsed_budget"], "budget_capped": True}
         still_pending, failed_labels, non_retryable_slots = self._score_batch(batch_items, retry_delays or {})
         for index in still_pending:
@@ -519,7 +585,8 @@ class _FanoutDecisionState:
         sticky_failed_slots = self._invalidate_failed_sticky(still_pending)
         attempt_idx = max(0, attempt_num - 1)
         budget_exhausted = self.max_wait_budget > 0.0 and self.waited_s >= self.max_wait_budget
-        has_next = (attempt_idx < len(self.ladder)) and not budget_exhausted
+        calls_exhausted = remaining_calls is not None and len(still_pending) > remaining_calls
+        has_next = attempt_idx < len(self.ladder) and not (expired or budget_exhausted or calls_exhausted)
 
         deferred_switched_now, deferred_targets = self._apply_deferred_sticky(
             still_pending, non_retryable_slots, has_next
@@ -547,11 +614,10 @@ class _FanoutDecisionState:
 
         candidates = set(still_pending) - non_retryable_slots
         only_fast_switched = bool(switched_now) and candidates <= switched_now and (not due or candidates <= deferred_switched_now)
-        delay = self.ladder[attempt_idx] if has_next and not only_fast_switched else 0.0
-        if self.max_wait_budget > 0:
-            delay = min(delay, max(0.0, self.max_wait_budget - self.waited_s))
+        scheduled = self.ladder[attempt_idx] if has_next and not only_fast_switched else 0.0
         retry_after = max(((retry_delays or {}).get(i, 0) for i in candidates - switched_now), default=0)
-        delay = max(delay, retry_after)
+        remaining = self.deadline - time.monotonic() if self.deadline is not None else None
+        delay, limited_by = _retry_wait(scheduled, retry_after, self.waited_s, self.max_wait_budget, remaining)
         if has_next and self.cooldown_s:
             for index in candidates:
                 if attempts.cooldowns.remaining(_slot_identity(self.slots[index])) > delay:
@@ -571,7 +637,7 @@ class _FanoutDecisionState:
         self.pending_indices = still_pending
         healthy_count = sum(1 for r in self.resolved if r is not None)
         max_possible_healthy = healthy_count + len(self.pending_indices)
-        if not self.pending_indices or not has_next or max_possible_healthy < self.required_healthy:
+        if not self.pending_indices or not has_next or max_possible_healthy < self.required_healthy or limited_by:
             all_failed_names = list(dict.fromkeys([*self.permanently_failed_labels, *failed_labels]))
             if healthy_count >= self.required_healthy:
                 self._pin_warm_backups()
@@ -583,25 +649,22 @@ class _FanoutDecisionState:
                     "healthy": healthy_count,
                     "failed": all_failed_names,
                 }
+            if remaining_calls is not None and healthy_count:
+                # Strategic must retain dissent even when a partial batch cannot authorize the operation.
+                return {"action": "partial", "outputs": self.assemble_outputs(), "allow_cache": False,
+                        "quorum": False, "healthy": healthy_count, "failed": all_failed_names}
             return {
                 "action": "abort",
-                "failed": all_failed_names,
+                "failed": ["elapsed_budget"] if limited_by == "elapsed" else all_failed_names,
                 "forbidden": bool(non_retryable_slots & self.pending_forbidden),
-                "budget_capped": bool(
+                "budget_capped": bool(limited_by or (
                     budget_exhausted
                     and max_possible_healthy >= self.required_healthy
                     and attempt_idx < len(self.ladder)
                     and bool(self.pending_indices)
-                ),
+                )),
             }
 
-        exceeds_wait = self.max_wait_budget > 0 and delay > self.max_wait_budget - self.waited_s
-        exceeds_elapsed = self.deadline is not None and time.monotonic() + delay >= self.deadline
-        if exceeds_wait or exceeds_elapsed:
-            if healthy_count >= self.required_healthy:
-                return {"action": "accept", "outputs": self.assemble_outputs(), "allow_cache": False,
-                        "quorum": True, "healthy": healthy_count, "failed": failed_labels}
-            return {"action": "abort", "failed": ["elapsed_budget"] if exceeds_elapsed else failed_labels, "budget_capped": True}
         return {
             "action": "retry",
             "slots": [dict(self.slots[i]) for i in self.pending_indices],

@@ -43,6 +43,12 @@ DEFAULTS: dict[str, Any] = {
     "secondary_reference_model": "",
     "fallback_trigger_attempts": 2,
     "min_healthy_references": 0,
+    "advisor_mode": "classic",
+    "advisor_budget": 4,
+    "simulate_advisor": False,
+    "review_decisions": True,
+    "review_before_release": False,
+    "review_after_release": False,
     "adaptive_fanout": False,
     "adaptive_max_interval": 5,
     "adaptive_cache_keepalive_s": 240,
@@ -54,6 +60,7 @@ DEFAULTS: dict[str, Any] = {
 }
 GLOBAL_FIELDS = frozenset({"enabled", "language", "preset_overrides"})
 RETRY_FIELDS = frozenset({"sync_hermes_retries", "custom_retries", "ladder"})
+BACKUP_FIELDS = frozenset({"secondary_reference_model", "enable_secondary_fallback"})
 
 _VI_ALIASES = frozenset({"vi", "vn", "vi-vn", "vietnamese", "tiếng việt", "tieng viet"})
 _EN_ALIASES = frozenset({"en", "en-us", "en-gb", "english", "tiếng anh", "tieng anh"})
@@ -167,10 +174,12 @@ def _parse_custom_retries(val: Any) -> int:
         return 0
 
 
-def _read_hermes_api_max_retries() -> int:
+def _read_hermes_api_max_retries(host_config: dict[str, Any] | None = None) -> int:
     try:
-        from hermes_cli import config
-        cfg = getattr(config, "load_config_readonly", config.load_config)()
+        if host_config is None:
+            from hermes_cli import config
+            host_config = getattr(config, "load_config_readonly", config.load_config)()
+        cfg = host_config or {}
         val = int(cfg.get("agent", {}).get("api_max_retries", 3))
         return max(1, min(25, val))
     except Exception:
@@ -194,14 +203,14 @@ def generate_ladder(attempts: int) -> list[float]:
     return [float(x) for x in (base_ramp + [60.0] * (intervals - len(base_ramp)))]
 
 
-def effective_ladder(config: dict[str, Any] | None = None) -> list[float]:
+def effective_ladder(config: dict[str, Any] | None = None, *, host_config: dict[str, Any] | None = None) -> list[float]:
     if config is None:
         config = load()
     custom = _parse_custom_retries(config.get("custom_retries"))
     if custom > 0:
         return generate_ladder(custom)
     if config.get("sync_hermes_retries"):
-        attempts = _read_hermes_api_max_retries()
+        attempts = _read_hermes_api_max_retries(host_config)
         return generate_ladder(attempts)
     return [float(x) for x in config.get("ladder") or DEFAULTS["ladder"]]
 
@@ -222,6 +231,80 @@ def ladder_source(config: dict[str, Any] | None = None, *, ladder: list[float] |
 _lock = threading.RLock()
 _ctx_ref: Any = None
 _legacy_state_checked = False
+_config_generation = 0
+
+
+def config_generation() -> int:
+    with _lock:
+        return _config_generation
+
+
+def strategic_presets(config: dict[str, Any] | None = None) -> tuple[bool, list[str]]:
+    cfg = load() if config is None else config
+    default_strategic = cfg.get("advisor_mode") == "strategic"
+    overrides = sorted(
+        entry["name"]
+        for entry in cfg.get("preset_overrides", [])
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and (entry.get("settings") or {}).get("advisor_mode") == "strategic"
+    )
+    return default_strategic, overrides
+
+
+def any_release_checkpoints(config: dict[str, Any] | None = None) -> bool:
+    cfg = load() if config is None else config
+    if cfg.get("advisor_mode") == "strategic" and (cfg.get("review_before_release") or cfg.get("review_after_release")):
+        return True
+    for entry in cfg.get("preset_overrides", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            continue
+        effective = for_preset(entry["name"], cfg)
+        if effective.get("advisor_mode") == "strategic" and (effective.get("review_before_release") or effective.get("review_after_release")):
+            return True
+    return False
+
+
+def _native_mode_active() -> bool:
+    if not __package__:
+        return False
+    try:
+        from . import gate
+    except ImportError:
+        return False
+    return bool(getattr(gate, "_native_mode_active", False))
+
+
+def validate_prospective_config(
+    current_base: dict[str, Any], merged_base: dict[str, Any], *, native_mode: bool, lang: str = "",
+) -> None:
+    if not native_mode:
+        return
+    cur_default, cur_overrides = strategic_presets(current_base)
+    new_default, new_overrides = strategic_presets(merged_base)
+    introduced = (new_default and not cur_default) or bool(set(new_overrides) - set(cur_overrides))
+    if not introduced:
+        names = {
+            entry["name"]
+            for source in (current_base, merged_base)
+            for entry in source.get("preset_overrides", [])
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+        introduced = any(
+            for_preset(name, merged_base).get("advisor_mode") == "strategic"
+            and for_preset(name, current_base).get("advisor_mode") != "strategic"
+            for name in names
+        )
+    if introduced:
+        target_lang = normalize_language(lang or merged_base.get("language"))
+        message = "Strategic Advisor requires the in-process Hermes integration."
+        if __package__:
+            try:
+                from . import i18n
+                message = i18n.msg("strategic_native", lang=target_lang)
+            except ImportError:
+                pass
+        raise ValueError(message)
 
 
 def migrate_legacy_state(legacy_path: Path | None = None, target_path: Path | None = None) -> bool:
@@ -297,9 +380,11 @@ def _entry_settings(config: dict[str, Any]) -> dict[str, Any]:
     return {k: source[k] for k in DEFAULTS if source.get(k) is not None}
 
 
-def _read_ctx_settings() -> dict[str, Any] | None:
+def _read_ctx_settings(host_config: dict[str, Any] | None = None) -> dict[str, Any] | None:
     ctx = _ctx_ref
     if _hermes_context() or ctx is None:
+        if host_config is not None:
+            return _entry_settings(host_config)
         try:
             from hermes_cli.config import load_config_readonly
         except ImportError:
@@ -321,6 +406,7 @@ def _read_ctx_settings() -> dict[str, Any] | None:
 
 
 INTEGER_LIMITS = {
+    "advisor_budget": (0, 32),
     "custom_retries": (0, 25),
     "cooldown_s": (0, 3600),
     "fallback_trigger_attempts": (1, 10),
@@ -359,12 +445,15 @@ def _normalise_values(raw: Any) -> dict[str, Any]:
         config["language"] = normalize_language(raw.get("language"))
     if isinstance(raw.get("enabled"), bool):
         config["enabled"] = raw["enabled"]
+    if raw.get("advisor_mode") in ("classic", "strategic"):
+        config["advisor_mode"] = raw["advisor_mode"]
 
     ladder = parse_ladder(raw.get("ladder"))
     if ladder:
         config["ladder"] = ladder
 
     for bool_key in (
+        "simulate_advisor", "review_decisions", "review_before_release", "review_after_release",
         "sync_hermes_retries",
         "block_aggregator_fallback",
         "enable_secondary_fallback",
@@ -435,16 +524,21 @@ def one_shot_preset(preset: dict[str, Any]) -> str:
     return routes.one_shot(routes.host_config(), preset).name
 
 
-def inherit_preset_fields(name: str, fields: list[str]) -> dict[str, Any]:
+SettingsValidator = Callable[[dict[str, Any]], None]
+
+
+def inherit_preset_fields(name: str, fields: list[str], *, validate: SettingsValidator | None = None) -> dict[str, Any]:
     if not fields or any(not isinstance(key, str) for key in fields):
         raise ValueError("Invalid preset fields")
     keys = set(fields)
     if not RETRY_FIELDS.isdisjoint(keys):
         keys.update(RETRY_FIELDS)
-    return save_preset(name, dict.fromkeys(keys))
+    return save_preset(name, dict.fromkeys(keys), validate=validate)
 
 
-def save_preset(name: str, patch: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:
+def save_preset(
+    name: str, patch: dict[str, Any], *, reset: bool = False, validate: SettingsValidator | None = None,
+) -> dict[str, Any]:
     if not name.strip() or any(k not in DEFAULTS or k in GLOBAL_FIELDS for k in patch):
         raise ValueError("Invalid preset override")
 
@@ -462,7 +556,7 @@ def save_preset(name: str, patch: dict[str, Any], *, reset: bool = False) -> dic
             entries.append({"name": name, "settings": overrides})
         return {"preset_overrides": entries}
 
-    return _save(apply)
+    return _save(apply, preset=name, validate=validate)
 
 
 def _write_state_file(value: dict[str, Any]) -> None:
@@ -540,11 +634,11 @@ def _write_ctx_settings(patch: dict[str, Any], host: Any) -> None:
         raise
 
 
-def load() -> dict[str, Any]:
+def load(*, host_config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve live plugin settings first, then state.json, then safe defaults."""
     with _lock:
         raw_file = _read_state_file()
-        raw_ctx = _read_ctx_settings()
+        raw_ctx = _read_ctx_settings(host_config)
         value = _normalise({**(raw_file or {}), **(raw_ctx or {})})
         seed = _ctx_ref is not None and callable(getattr(_ctx_ref, "set_config", None))
         missing = seed and DEFAULTS.keys() - (raw_ctx or {}).keys()
@@ -569,17 +663,23 @@ def enabled() -> bool:
     return bool(load()["enabled"])
 
 
-def save(patch: dict[str, Any]) -> dict[str, Any]:
+def save(patch: dict[str, Any], *, validate: SettingsValidator | None = None) -> dict[str, Any]:
     """Persist a partial update to live plugin settings and the CLI snapshot."""
-    return _save(lambda _: patch)
+    return _save(lambda _: patch, validate=validate)
 
 
-def _save(update: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+def _save(
+    update: Callable[[dict[str, Any]], dict[str, Any]], *, preset: str = "", validate: SettingsValidator | None = None,
+) -> dict[str, Any]:
+    global _config_generation
     try:
         with _lock, _settings_transaction() as host:
             current, live = _transaction_values(host)
             patch = update(current)
             merged = _normalise({**current, **patch})
+            validate_prospective_config(current, merged, native_mode=_native_mode_active(), lang=merged["language"])
+            if validate is not None:
+                validate(for_preset(preset, merged))
             fields = set(patch).intersection(DEFAULTS)
             if _ctx_ref is not None:
                 fields.update(DEFAULTS.keys() - live.keys())
@@ -588,6 +688,9 @@ def _save(update: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
                 _write_state_file(merged)
             except OSError as exc:
                 logger.warning("true-moa: saved in Hermes, CLI snapshot refresh pending (%s)", exc)
+            _config_generation += 1
+    except ValueError:
+        raise
     except Exception as exc:
         raise RuntimeError(f"could not persist True MoA settings: {exc}") from exc
     if STATE_PATH is None:

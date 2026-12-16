@@ -10,17 +10,20 @@ import logging
 import re
 import sys
 import threading
+import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import attempts, cache, delivery, fanout, optimize, report, runtime, state
+from . import attempts, cache, checkpoints, delivery, fanout, i18n, optimize, report, routes, runtime, state
 from .decisions import (
     MoaReferenceOutage,
     _classify_reference_output,
     _FanoutDecisionState,
     _policy,
     invalid_preset,
+    retry_previews,
 )
 from .decisions import is_non_retryable_failure as is_non_retryable_failure
 
@@ -35,6 +38,7 @@ _TURN_API_REQ_MODULE = "agent.turn_api_request"
 _ASSEMBLY_MODULE = "agent.turn_request_assembly"
 _MAX_VERDICT_STATES = 64
 _MAX_AUX_PENDING = 128
+_MAX_NATIVE_GRANTS = 256
 
 # name -> (attribute, required parameter names in order). Verified before patching.
 _TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -74,6 +78,8 @@ _TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
 _lock = runtime.registry.lock
 _token = object()
 _native_mode_active = False
+_native_ctx: Any = None
+_native_classic_grants: OrderedDict[tuple[str, str, str], tuple[str, int]] = OrderedDict()
 _verdict_turn_state: dict[str, Any] = {}
 _aux_pending_msgs: dict[str, list[dict[str, Any]]] = {}
 _compat: dict[str, Any] = {
@@ -153,7 +159,13 @@ def _wrap_build_api_request(original: Callable[..., Any]) -> Callable[..., Any]:
             prepared = kwargs.get("_moa_prepared_request")
             if not isinstance(prepared, dict) or _live_bindings()[1]:
                 raise MoaReferenceOutage(("inactive_gate",), 0, 0.0)
-            delivery._verify_prepared(prepared, agent)
+            owner = getattr(getattr(getattr(agent, "client", None), "chat", None), "completions", None)
+            packet = dict(prepared)
+            delivery._verify_prepared(packet, agent, getattr(owner, "preset_name", ""), owner,
+                                      api_messages=kwargs.get("api_messages"))
+            if "_true_moa_review_digest" in packet:
+                kwargs["_moa_prepared_request"] = packet
+                kwargs["api_messages"] = packet["messages"]
         built = original(agent, **kwargs)
         if receipt is not None:
             payload = built.api_kwargs
@@ -199,14 +211,40 @@ _NATIVE_OPT_SEAMS: tuple[str, ...] = ("moa._fanout_cache_key", "moa._trim_messag
 
 
 _SUPPORT: dict[str, tuple[str, tuple[str, ...]]] = {
+    "config.resolve_moa_preset": ("resolve_moa_preset", ("config", "name")),
+    "config.decode_moa_turn": ("decode_moa_turn", ("message",)),
+    "gateway.local": ("one_turn_runtime", ("override",)),
+    "cli.moa": ("_cmd_moa", ("cmd_original",)),
     "assembly._append_moa_context": ("_append_moa_context", ("agent", "moa_config")),
     "aux._try_configured_fallback_chain": ("_try_configured_fallback_chain", ("task",)),
     "aux._try_main_fallback_chain": ("_try_main_fallback_chain", ("task",)),
     "aux._try_payment_fallback": ("_try_payment_fallback", ("task",)),
     "moa._run_reference": ("_run_reference", ("slot",)),
+    "moa._settle_interrupted": ("_settle_interrupted", ("futures", "results", "reference_models", "late_accounting_sink")),
     "moa.call_llm": ("call_llm", ()),
 }
-_PROBES = {"moa._run_reference", "moa.call_llm"}
+_PROBES = {"moa._run_reference", "moa.call_llm", "moa._settle_interrupted"}
+
+
+_QUEUED_GATEWAY = {
+    "gateway.default_preset": ("default_preset", ()),
+    "gateway.stamp": ("stamp_moa_turn", ("event", "envelope")),
+    "gateway.restore": ("restore_moa_turn", ("envelope", "event")),
+}
+_DIRECT_GATEWAY: dict[str, tuple[str, tuple[str, ...]]] = {
+    "gateway.command": ("_hm_cmd_moa", ("event", "source", "_quick_key"))
+}
+_gateway_support: dict[str, tuple[str, tuple[str, ...]]] = {}
+
+
+def _load_gateway() -> dict[str, tuple[str, tuple[str, ...]]]:
+    # Older Hermes releases handle /moa directly in GatewayInboundMixin.
+    core = Path(inspect.getfile(importlib.import_module("hermes_cli"))).resolve().parent.parent
+    queued = (core / "gateway" / "session_moa_turn.py").is_file()
+    module = importlib.import_module("gateway.session_moa_turn" if queued else "gateway.run_inbound")
+    if not Path(inspect.getfile(module)).resolve().is_relative_to(core):
+        raise ImportError(f"{module.__name__} belongs to a different Hermes installation")
+    return _QUEUED_GATEWAY if queued else _DIRECT_GATEWAY
 
 
 def _owners() -> dict[str, Any]:
@@ -221,25 +259,37 @@ def _owners() -> dict[str, Any]:
         "moa._trim_messages_for_reference": moa,
         "moa.aggregate_moa_context": moa,
         "assembly.build_api_request": sys.modules.get(_TURN_API_REQ_MODULE),
+        "config.resolve_moa_preset": sys.modules.get("hermes_cli.moa_config"),
+        "config.decode_moa_turn": sys.modules.get("hermes_cli.moa_config"),
+        "gateway.command": getattr(sys.modules.get("gateway.run_inbound"), "GatewayInboundMixin", None),
+        "gateway.default_preset": sys.modules.get("gateway.session_moa_turn"),
+        "gateway.stamp": sys.modules.get("gateway.session_moa_turn"),
+        "gateway.restore": sys.modules.get("gateway.session_moa_turn"),
+        "gateway.local": sys.modules.get("gateway.session_cli_turn"),
+        "cli.moa": getattr(sys.modules.get("hermes_cli.cli_model_switch_mixin"), "CLIModelSwitchMixin", None),
         "assembly._append_moa_context": sys.modules.get(_ASSEMBLY_MODULE),
         "aux._try_main_agent_model_fallback": sys.modules.get(_AUX_MODULE),
         "aux._try_configured_fallback_chain": sys.modules.get(_AUX_MODULE),
         "aux._try_main_fallback_chain": sys.modules.get(_AUX_MODULE),
         "aux._try_payment_fallback": sys.modules.get(_AUX_MODULE),
         "moa._run_reference": moa,
+        "moa._settle_interrupted": moa,
         "moa.call_llm": moa,
     }
 
 
 def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], list[str], str]:
+    global _gateway_support
     checked = list(target_keys)
     missing: list[str] = []
     native = target_keys == _NATIVE_OPT_SEAMS
     try:
         importlib.import_module(_MOA_MODULE)
         if not native:
-            for module in (_AUX_MODULE, _TURN_API_REQ_MODULE, _ASSEMBLY_MODULE):
+            for module in (_AUX_MODULE, _TURN_API_REQ_MODULE, _ASSEMBLY_MODULE, "hermes_cli.moa_config",
+                           "gateway.session_cli_turn", "hermes_cli.cli_model_switch_mixin"):
                 importlib.import_module(module)
+            gateway = _load_gateway()
     except Exception as exc:
         return checked, [], missing, f"import failed: {exc}"
 
@@ -253,22 +303,32 @@ def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], li
         "moa._trim_messages_for_reference": cache._wrap_trim_messages_for_reference,
         "moa.aggregate_moa_context": delivery._wrap_aggregate_moa_context,
         "assembly.build_api_request": _wrap_build_api_request,
+        "config.resolve_moa_preset": routes.wrap_resolve,
+        "config.decode_moa_turn": routes.wrap_decode,
+        "gateway.command": routes.wrap_gateway_command,
+        "gateway.default_preset": routes.wrap_default,
+        "gateway.stamp": routes.wrap_stamp,
+        "gateway.restore": routes.wrap_restore,
+        "gateway.local": routes.wrap_local,
+        "cli.moa": routes.wrap_cli,
         "assembly._append_moa_context": delivery._wrap_append_context,
         "aux._try_main_agent_model_fallback": _wrap_model_fallback,
         "aux._try_configured_fallback_chain": attempts.protect_route,
         "aux._try_main_fallback_chain": attempts.protect_route,
         "aux._try_payment_fallback": attempts.protect_route,
         "moa._run_reference": attempts.wrap_reference,
+        "moa._settle_interrupted": fanout.wrap_interrupted,
         "moa.call_llm": attempts.wrap_call,
     }
     selected = {key: _TARGETS[key] for key in target_keys}
     if not native:
         selected.update(_SUPPORT)
+        selected.update(gateway)
     bindings: dict[str, runtime.Binding] = {}
     for key, (name, expected) in selected.items():
         owner = owners[key]
         current = getattr(owner, name, None)
-        if current is None and key in _SUPPORT and key.startswith("aux."):
+        if current is None and key in _SUPPORT and (key.startswith("aux.") or key == "moa._settle_interrupted"):
             continue
         if not callable(current):
             missing.append(f"{key} (attribute absent)")
@@ -285,6 +345,8 @@ def _apply_seams(target_keys: tuple[str, ...]) -> tuple[list[str], list[str], li
         runtime.registry.attach(_token, __package__ or "true_moa", bindings)
     except Exception as exc:
         return checked, [], missing, f"patch failed: {exc}"
+    if not native:
+        _gateway_support = gateway
     return checked, list(target_keys), [], ""
 
 
@@ -295,13 +357,14 @@ def _live_bindings() -> tuple[list[str], list[str]]:
         active = [key for key in keys if runtime.registry.active(_token, key, owners[key])]
         missing = [key for key in keys if key not in active]
         if not _native_mode_active:
-            for key, (name, _) in _SUPPORT.items():
+            for key, (name, _) in {**_SUPPORT, **_gateway_support}.items():
                 if key in _PROBES:
                     continue
                 if key.startswith("aux.") and not hasattr(owners[key], name):
                     continue
                 if not runtime.registry.active(_token, key, owners[key]):
                     missing.append(key)
+            missing.extend(checkpoints.missing())
         return active, missing
 
 
@@ -310,13 +373,19 @@ def install(force: bool = False) -> dict[str, Any]:
     with _lock:
         if _native_mode_active:
             if force:
+                if _native_ctx is not None:
+                    return activate_native_hooks(_native_ctx)
                 _, wrapped, _, error = _apply_seams(_NATIVE_OPT_SEAMS)
                 hooks = [v for v in _compat["wrapped"] if v.startswith("hook:")]
                 _compat.update(wrapped=hooks + wrapped, opt_seams_degraded=bool(error), opt_seams_error=error)
             return dict(_compat)
         if not force and _compat.get("installed") and not _live_bindings()[1]:
             return dict(_compat)
+        checkpoints.register()
         checked, wrapped, missing, error = _apply_seams(tuple(_TARGETS))
+        missing.extend(checkpoints.missing())
+        if missing and not error:
+            error = "Incomplete Strategic Advisor integration"
         _compat = {
             "ok": not error, "installed": not error, "mode": "in_process",
             "core_version": _core_version(), "plugin_version": PLUGIN_VERSION, "target_core": TARGET_CORE,
@@ -373,23 +442,7 @@ def handle_post_auxiliary_call(**kwargs: Any) -> None:
         return
     if not state.load()["enabled"]:
         return
-    raw_usage = kwargs.get("usage")
-
-    def _u(field: str, fallback: str = "") -> int:
-        if raw_usage is None:
-            return 0
-        val = raw_usage.get(field) if isinstance(raw_usage, dict) else getattr(raw_usage, field, None)
-        if not val and fallback:
-            val = raw_usage.get(fallback) if isinstance(raw_usage, dict) else getattr(raw_usage, fallback, None)
-        return int(val or 0)
-
-    usage_dict = {
-        "input_tokens": _u("input_tokens", "prompt_tokens"),
-        "cache_read_tokens": _u("cache_read_tokens"),
-        "cache_write_tokens": _u("cache_write_tokens"),
-        "output_tokens": _u("output_tokens"),
-        "reasoning_tokens": _u("reasoning_tokens"),
-    }
+    usage_dict = report.measured_usage(kwargs.get("usage"))
     provider = str(kwargs.get("provider") or "")
     model = str(kwargs.get("model") or "")
     model_key = f"{provider}:{model}" if provider and model else (model or "unknown")
@@ -397,7 +450,7 @@ def handle_post_auxiliary_call(**kwargs: Any) -> None:
     scope_key = f"{session_id}|{model_key}" if session_id else f"moa|{model_key}"
     duration = kwargs.get("api_duration")
     latency_ms = None
-    if isinstance(duration, (float, int)) and 0 <= duration < float("inf"):
+    if isinstance(duration, (float, int)) and not isinstance(duration, bool) and 0 <= duration < 2**53 / 1000:
         latency_ms = round(duration * 1000)
     tel = optimize.PREFIX_TRACKER.observe(
         preset="moa",
@@ -409,8 +462,9 @@ def handle_post_auxiliary_call(**kwargs: Any) -> None:
         slot_index=0,
         scope_key=scope_key,
     )
-    report.event("reference_call", **tel, outcome="failed" if kwargs.get("error") is not None else "ok",
-                 latency_source="worker" if latency_ms is not None else "unknown",
+    report.event("reference_call", **tel, advisor_mode="classic", role="advisor", attempt_id=uuid.uuid4().hex,
+                 outcome="failed" if kwargs.get("error") is not None else "ok",
+                 latency_source="worker" if latency_ms is not None else "unknown", usage_reported=report.has_tokens(usage_dict),
                  **report.known_price(kwargs.get("cost_status"), kwargs.get("cost_usd")))
 
 
@@ -436,6 +490,126 @@ def handle_auxiliary_fallback_policy(
     return None
 
 
+def record_native_classic_grant(session_id: str, turn_id: str, preset_name: str, config_gen: int) -> None:
+    if not session_id:
+        return
+    key = (runtime.profile_key(), session_id, turn_id)
+    with _lock:
+        _native_classic_grants.pop(key, None)
+        _native_classic_grants[key] = (preset_name, config_gen)
+        while len(_native_classic_grants) > _MAX_NATIVE_GRANTS:
+            _native_classic_grants.popitem(last=False)
+
+
+def revoke_native_classic_grant(session_id: str, turn_id: str = "") -> None:
+    if not session_id:
+        return
+    profile = runtime.profile_key()
+    with _lock:
+        if turn_id:
+            _native_classic_grants.pop((profile, session_id, turn_id), None)
+            return
+        for key in [k for k in _native_classic_grants if k[0] == profile and k[1] == session_id]:
+            _native_classic_grants.pop(key, None)
+
+
+def has_native_classic_grant(session_id: str, turn_id: str, base: dict[str, Any]) -> bool:
+    if not session_id:
+        return False
+    profile = runtime.profile_key()
+    cur_gen = state.config_generation()
+    with _lock:
+        entry = _native_classic_grants.get((profile, session_id, turn_id))
+        if entry is None and turn_id == "":
+            matches = [val for k, val in _native_classic_grants.items() if k[0] == profile and k[1] == session_id]
+            entry = matches[0] if len(matches) == 1 else None
+        elif entry is not None and turn_id == "":
+            others = [k for k in _native_classic_grants if k[0] == profile and k[1] == session_id and k[2] != ""]
+            if others:
+                entry = None
+    if entry is None:
+        return False
+    grant_preset, grant_gen = entry
+    return grant_gen == cur_gen and state.for_preset(grant_preset, base).get("advisor_mode") == "classic"
+
+
+def _native_required_hooks() -> dict[str, Callable[..., Any]]:
+    return {
+        "moa_fanout_verdict": handle_moa_fanout_verdict,
+        "auxiliary_fallback_policy": handle_auxiliary_fallback_policy,
+        "pre_tool_call": checkpoints.before_native,
+        "on_session_end": checkpoints.close_native,
+    }
+
+
+def _native_missing_hooks(ctx: Any) -> list[str]:
+    missing: list[str] = []
+    if ctx is None:
+        missing.extend(checkpoints.missing_native())
+        return missing
+    manager = getattr(ctx, "_manager", None)
+    if manager is not None and callable(getattr(manager, "iter_hook_callbacks", None)):
+        for hook_name, callback in _native_required_hooks().items():
+            if hook_name in ("pre_tool_call", "on_session_end"):
+                continue
+            if manager.iter_hook_callbacks(hook_name).count(callback) != 1:
+                missing.append(f"hook:{hook_name}")
+    for hook_name in checkpoints.missing_native(ctx):
+        missing.append(f"hook:{hook_name}")
+    return missing
+
+
+def native_compatibility(
+    base_config: dict[str, Any] | None = None,
+    *,
+    selected_preset: str = "",
+    native_active: bool | None = None,
+) -> dict[str, Any]:
+    base = state.load() if base_config is None else base_config
+    active = _native_mode_active if native_active is None else bool(native_active)
+    mode = "native_hooks" if active else "in_process"
+    lang = state.normalize_language(base.get("language"))
+    strategic_default, strategic_overrides = state.strategic_presets(base)
+    effective = state.for_preset(selected_preset, base) if selected_preset else base
+    selected_strategic = effective.get("advisor_mode") == "strategic"
+    any_strategic = strategic_default or bool(strategic_overrides)
+    any_rel = state.any_release_checkpoints(base)
+    hooks_missing: list[str] = []
+    if active:
+        with _lock:
+            recorded_missing = list(_compat.get("missing") or []) if not _compat.get("installed") else []
+            live_missing = _native_missing_hooks(_native_ctx)
+        hooks_missing = list(dict.fromkeys([*recorded_missing, *live_missing]))
+    if not active:
+        compat_ok = True
+        compat_error = ""
+        compat_missing: list[str] = []
+    else:
+        compat_ok = (not hooks_missing) and (not selected_strategic) and (selected_preset != "" or not any_strategic)
+        compat_missing = list(hooks_missing)
+        if hooks_missing:
+            compat_error = "; ".join(hooks_missing)
+        elif selected_strategic:
+            compat_error = i18n.msg("strategic_native", lang=lang)
+        elif selected_preset == "" and strategic_overrides:
+            compat_error = i18n.msg("strategic_native_presets", lang=lang, presets=", ".join(strategic_overrides))
+        else:
+            compat_error = ""
+    return {
+        "mode": mode,
+        "native_active": active,
+        "strategic_default": strategic_default,
+        "strategic_overrides": strategic_overrides,
+        "selected_strategic": selected_strategic,
+        "any_strategic": any_strategic,
+        "any_release_checkpoints": any_rel,
+        "hooks_missing": hooks_missing,
+        "compat_ok": compat_ok,
+        "compat_error": compat_error,
+        "compat_missing": compat_missing,
+    }
+
+
 def _verdict_session_key(preset_name: str | None, preset_config: dict[str, Any] | None, kwargs: dict[str, Any]) -> str:
     explicit = kwargs.get("turn_id") or kwargs.get("api_request_id") or kwargs.get("session_id")
     if explicit:
@@ -457,14 +631,25 @@ def handle_moa_fanout_verdict(
     **kwargs: Any,
 ) -> dict[str, Any] | None:
     """Official ``moa_fanout_verdict`` hook handler (PR #157214) backed by ``_FanoutDecisionState``."""
-    if not preset_name and preset_config:
-        preset_name = state.one_shot_preset(preset_config)
-    config = state.for_preset(preset_name)
-    if not config["enabled"]:
+    base = state.load()
+    if not base["enabled"]:
         return None
+    if not preset_name and preset_config:
+        chosen = routes.one_shot(routes.host_config(), preset_config)
+        if chosen.issue:
+            return {"action": "abort", "message": str(MoaReferenceOutage((chosen.issue,), 0, 0))}
+        preset_name = chosen.name
+    config = state.for_preset(preset_name, base)
+    session_id = str(kwargs.get("session_id") or "").strip()
+    turn_id = str(kwargs.get("turn_id") or "").strip()
+    if config["advisor_mode"] == "strategic":
+        revoke_native_classic_grant(session_id, turn_id)
+        report.event("reference_outage", preset=str(preset_name or "oneshot"), failed=["strategic_native"], attempts=attempt, waited_s=0.0)
+        return {"action": "abort", "message": i18n.msg("strategic_native", lang=config["language"])}
     outputs = list(reference_outputs or [])
     slots = [dict(s) for s in (active_slots or [])]
     if not outputs:
+        revoke_native_classic_grant(session_id, turn_id)
         with _lock:
             _verdict_turn_state.pop(_verdict_session_key(preset_name, preset_config, kwargs), None)
         return {"action": "abort", "message": str(MoaReferenceOutage(("insufficient_advisors",), attempt, 0))}
@@ -526,14 +711,18 @@ def handle_moa_fanout_verdict(
 
         if step["action"] == "accept":
             if had_empty_rejection:
+                revoke_native_classic_grant(session_id, turn_id)
                 _verdict_turn_state.pop(key, None)
                 return {"action": "abort", "message": str(MoaReferenceOutage(("missing_guidance",), attempt, decision.waited_s))}
             _verdict_turn_state.pop(key, None)
+            if session_id:
+                record_native_classic_grant(session_id, turn_id, preset_name or "", state.config_generation())
             if step["quorum"]:
                 report.event("quorum_accepted", preset=preset_tag, healthy=step["healthy"], total=decision.total_slots, failed=step["failed"])
             return {"action": "accept", "cache": bool(step["allow_cache"])}
 
         if step["action"] == "abort":
+            revoke_native_classic_grant(session_id, turn_id)
             _verdict_turn_state.pop(key, None)
             outage_exc = MoaReferenceOutage(
                 tuple(step["failed"]),
@@ -555,22 +744,79 @@ def handle_moa_fanout_verdict(
         return {"action": "retry", "slots": list(step["slots"]), "delay_s": delay_s, "merge_healthy": True}
 
 
+def _rollback_registrations(registrations: list[Any]) -> None:
+    for reg in reversed(registrations):
+        for method in ("unregister", "release", "remove"):
+            fn = getattr(reg, method, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+
+
 def activate_native_hooks(ctx: Any) -> dict[str, Any]:
-    """Bind official PR #157214 hooks plus opt-in cache/trim seams when running in-process."""
-    global _compat, _native_mode_active
+    """Bind official PR #157214 hooks plus fail-closed release guards and opt-in cache/trim seams."""
+    global _compat, _native_mode_active, _native_ctx
     with _lock:
         if _token in runtime.registry.clients:
             uninstall()
-        ctx.register_hook("moa_fanout_verdict", handle_moa_fanout_verdict)
-        ctx.register_hook("auxiliary_fallback_policy", handle_auxiliary_fallback_policy)
-        registered = ["hook:moa_fanout_verdict", "hook:auxiliary_fallback_policy"]
+        _native_ctx = ctx
+        manager = getattr(ctx, "_manager", None)
+        inspect_hooks = getattr(manager, "iter_hook_callbacks", None) if manager is not None else None
+        required = _native_required_hooks()
+        registrations: list[Any] = []
+        registered: list[str] = []
+        failed_hooks: list[str] = []
+        for hook_name, callback in required.items():
+            try:
+                already = callable(inspect_hooks) and callback in inspect_hooks(hook_name)
+                if not already:
+                    reg = ctx.register_hook(hook_name, callback)
+                    if reg is not None:
+                        registrations.append(reg)
+                registered.append(f"hook:{hook_name}")
+            except Exception as exc:
+                logger.warning("true-moa: failed to register native hook %s (%s)", hook_name, exc)
+                failed_hooks.append(f"hook:{hook_name}")
+        missing = list(failed_hooks)
+        if callable(inspect_hooks):
+            for hook_name, callback in required.items():
+                tag = f"hook:{hook_name}"
+                if tag not in missing and inspect_hooks(hook_name).count(callback) != 1:
+                    missing.append(tag)
+        if missing:
+            _rollback_registrations(registrations)
+            _native_classic_grants.clear()
+            _verdict_turn_state.clear()
+            _aux_pending_msgs.clear()
+            _native_mode_active = True
+            _compat = {
+                "ok": False,
+                "installed": False,
+                "mode": "native_hooks",
+                "core_version": _core_version(),
+                "plugin_version": PLUGIN_VERSION,
+                "target_core": TARGET_CORE,
+                "checked": [f"hook:{k}" for k in required],
+                "wrapped": [],
+                "missing": missing,
+                "error": "Native hook registration incomplete",
+                "opt_seams_degraded": False,
+                "opt_seams_error": "",
+            }
+            report.event("gate_install_failed", core_version=_compat["core_version"], missing=missing)
+            return dict(_compat)
+
         try:
             plugins_mod = importlib.import_module("hermes_cli.plugins")
             valid = set(getattr(plugins_mod, "VALID_HOOKS", ()))
             if {"pre_auxiliary_call", "post_auxiliary_call"}.issubset(valid):
-                ctx.register_hook("pre_auxiliary_call", handle_pre_auxiliary_call)
-                ctx.register_hook("post_auxiliary_call", handle_post_auxiliary_call)
-                registered.extend(["hook:pre_auxiliary_call", "hook:post_auxiliary_call"])
+                for aux_name, aux_cb in (("pre_auxiliary_call", handle_pre_auxiliary_call), ("post_auxiliary_call", handle_post_auxiliary_call)):
+                    if not (callable(inspect_hooks) and aux_cb in inspect_hooks(aux_name)):
+                        ctx.register_hook(aux_name, aux_cb)
+                    registered.append(f"hook:{aux_name}")
         except Exception as exc:
             logger.debug("true-moa: auxiliary telemetry hooks skipped (%s)", exc)
 
@@ -608,9 +854,11 @@ def activate_native_hooks(ctx: Any) -> dict[str, Any]:
 
 
 def deactivate_native_hooks() -> None:
-    global _native_mode_active, _compat
+    global _native_mode_active, _native_ctx, _compat
     with _lock:
         _native_mode_active = False
+        _native_ctx = None
+        _native_classic_grants.clear()
         _verdict_turn_state.clear()
         _aux_pending_msgs.clear()
         if _token in runtime.registry.clients:
@@ -633,9 +881,17 @@ def uninstall() -> dict[str, Any]:
         return {"restored": restored, "ok": True}
 
 
-def status(config: dict[str, Any] | None = None) -> dict[str, Any]:
+def status(
+    config: dict[str, Any] | None = None,
+    *,
+    host_config: dict[str, Any] | None = None,
+    advisors: int = 1,
+    base_config: dict[str, Any] | None = None,
+    selected_preset: str = "",
+) -> dict[str, Any]:
     config = state.load() if config is None else config
-    ladder = state.effective_ladder(config)
+    base = config if base_config is None else base_config
+    ladder = state.effective_ladder(config, host_config=host_config)
     source, count = state.ladder_source(config, ladder=ladder)
     wrapped, missing = _live_bindings()
     monitor_missing: list[str] = []
@@ -645,13 +901,27 @@ def status(config: dict[str, Any] | None = None) -> dict[str, Any]:
             monitor_missing = sorted(k for k in _PROBES if not runtime.registry.active(_token, k, owners[k]))
     if _native_mode_active:
         wrapped = [k for k in _compat["wrapped"] if k.startswith("hook:")] + wrapped
-    installed = bool(_compat.get("installed")) and (_native_mode_active or not missing)
+    compat = native_compatibility(base, selected_preset=selected_preset)
+    if _native_mode_active:
+        installed = bool(_compat.get("installed")) and not compat["hooks_missing"]
+        compat_ok = bool(installed and compat["compat_ok"])
+        compat_error = compat["compat_error"] or ("" if installed else str(_compat.get("error") or ""))
+        compat_missing = list(compat["compat_missing"])
+    else:
+        installed = bool(_compat.get("installed")) and not missing
+        compat_ok = installed
+        compat_error = "" if installed else "; ".join(_compat.get("missing") or missing) or _compat.get("error", "")
+        compat_missing = [] if installed else list(_compat.get("missing") or missing)
     return {
         "installed": installed,
         "profile": state.resolve_hermes_home().name,
         "mode": "native_hooks" if _native_mode_active else "in_process",
+        "advisor_mode": config["advisor_mode"],
+        "advisor_budget": config["advisor_budget"],
+        "simulate_advisor": config["simulate_advisor"],
         "enabled": bool(config["enabled"]),
         "ladder": ladder,
+        **retry_previews(config, ladder, advisors),
         "ladder_source": source,
         "ladder_attempts": count,
         "sync_hermes_retries": bool(config.get("sync_hermes_retries", False)),
@@ -678,9 +948,10 @@ def status(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "core_version": _compat.get("core_version") or _core_version(),
         "plugin_version": PLUGIN_VERSION,
         "target_core": TARGET_CORE,
-        "compat_ok": installed,
-        "compat_error": "" if installed else "; ".join(_compat.get("missing") or missing) or _compat.get("error", ""),
+        "compat_ok": compat_ok,
+        "compat_error": compat_error,
         "monitor_missing": monitor_missing,
-        "compat_missing": [] if installed else list(_compat.get("missing") or missing),
+        "compat_missing": compat_missing,
+        "native_compatibility": compat,
         "wrapped": wrapped,
     }

@@ -34,6 +34,7 @@ class Batch:
     reservations: dict[str, dict[str, Any] | None]
     samples: dict[int, Sample] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    interrupted: Callable[[str, Any], bool] | None = None
 
     def reserve(self, model: str) -> bool:
         key = model.strip().casefold()
@@ -138,7 +139,7 @@ def protect_route(original: Callable[..., Any]) -> Callable[..., Any]:
         config = batch.config if batch else state.load()
         if not (config["enabled"] and config["block_aggregator_fallback"]):
             return original(*args, **kwargs)
-        if original.__name__ == "_try_configured_fallback_chain":
+        if original.__name__ == "_try_configured_fallback_chain" and config.get("advisor_mode") != "strategic":
             result = original(*args, **kwargs)
             client, model, label = result
             if client is None:

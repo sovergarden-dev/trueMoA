@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -68,29 +70,173 @@ def selected(host: dict[str, Any], name: str = "") -> Preset:
     return parse(name, entries.get(name))
 
 
+_SELECTION = "_true_moa_selection"
+
+
+def _policy_digest(name: str, values: dict[str, Any], config: dict[str, Any]) -> str:
+    policy = _policy(state.for_preset(name, config))
+    return hashlib.sha256(json.dumps([name, values, policy], sort_keys=True, default=str).encode()).hexdigest()
+
+
+class SavedSelection(dict[str, Any]):
+    """Hermes normalizes away extra fields when it decodes a queued selection."""
+
+
+def wrap_resolve(original: Callable[..., Any]) -> Callable[..., Any]:
+    def resolve(config: Any, name: str | None = None) -> SavedSelection:
+        from hermes_cli.moa_config import normalize_moa_config
+
+        values = original(config, name)
+        key = str(name or normalize_moa_config(config)["default_preset"]).strip()
+        result = SavedSelection(values)
+        result[_SELECTION] = {"name": key, "policy": _policy_digest(key, values, state.load())}
+        return result
+
+    return resolve
+
+
+def wrap_decode(original: Callable[..., Any]) -> Callable[..., Any]:
+    def decode(message: Any) -> tuple[Any, dict[str, Any] | None]:
+        from hermes_cli.moa_config import MOA_MARKER_PREFIX
+
+        prompt, values = original(message)
+        if values is None:
+            return prompt, None
+        saved = SavedSelection(values)
+        raw = json.loads(base64.urlsafe_b64decode(message[len(MOA_MARKER_PREFIX):].strip())).get("config")
+        if isinstance(raw, dict):
+            for field in (_SELECTION, "preset_name", "name"):
+                if field in raw:
+                    saved[field] = raw[field]
+        return prompt, saved
+
+    return decode
+
+
 def one_shot(host: dict[str, Any], supplied: dict[str, Any]) -> Preset:
     from hermes_cli.moa_config import normalize_moa_config
 
-    name = str(supplied.get("preset_name") or supplied.get("name") or "").strip()
+    marker = supplied.get(_SELECTION, {})
+    if not isinstance(marker, dict):
+        return Preset("", {}, "policy_changed")
+    name = str(marker.get("name") or supplied.get("preset_name") or supplied.get("name") or "").strip()
     target = parse(name, supplied)
     if target.issue:
         return target
+    base = state.load()
+    if _SELECTION in supplied and (not name or marker.get("policy") != _policy_digest(name, target.values, base)):
+        return Preset(name, {}, "policy_changed")
     if not name:
         config = normalize_moa_config(host.get("moa"))
         matches = [key for key, value in config["presets"].items() if value == target.values]
-        default = config["default_preset"]
-        if default in matches:
-            name = default
-        elif len(matches) == 1:
-            name = matches[0]
-        elif any(selected(host, key).issue for key in matches):
+        if not matches:
+            return Preset("", {}, "policy_changed") if isinstance(supplied, SavedSelection) else target
+        if any(selected(host, key).issue for key in matches):
             return Preset("", {}, "invalid_route")
-        else:
+        policy = _policy(state.for_preset(matches[0], base))
+        if any(_policy(state.for_preset(key, base)) != policy for key in matches[1:]):
+            return Preset("", {}, "policy_changed")
+        default = config["default_preset"]
+        if len(matches) > 1 and default not in matches and policy == _policy(base):
             return target
+        name = default if default in matches else matches[0]
     saved = selected(host, name)
     if not saved.issue and saved.values != target.values:
         return Preset(name, {}, "policy_changed")
     return saved
+
+
+class ExplicitPreset(str):
+    """The Gateway passes the model name through its one-turn override to the agent."""
+
+    policy: str
+
+    def __str__(self) -> str:
+        # bind_moa_runtime converts the override to str before it constructs the client.
+        return self
+
+    def strip(self, chars: str | None = None) -> str:
+        # Hermes normalizes the model name before building the MoA facade.
+        value = super().strip(chars)
+        return self if value == self else value
+
+    @classmethod
+    def capture(cls, name: str) -> ExplicitPreset:
+        preset = selected(host_config(), name)
+        value = cls(name)
+        value.policy = _policy_digest(name, preset.values, state.load())
+        return value
+
+    def verify(self, preset: Preset) -> None:
+        if self != preset.name or self.policy != _policy_digest(self, preset.values, state.load()):
+            raise MoaReferenceOutage(("policy_changed",), 0, 0)
+
+
+def wrap_gateway_command(original: Callable[..., Any]) -> Callable[..., Any]:
+    async def command(self: Any, event: Any, source: Any, _quick_key: Any) -> Any:
+        result = await original(self, event, source, _quick_key)
+        if not result[0] and state.enabled():
+            override = self._session_state(_quick_key).conversation.model_override
+            if override and override.get("provider") == "moa":
+                override["model"] = ExplicitPreset.capture(override["model"])
+        return result
+
+    return command
+
+
+def wrap_default(original: Callable[..., Any]) -> Callable[..., Any]:
+    async def default_preset() -> str:
+        name = await original()
+        return ExplicitPreset.capture(name) if state.enabled() else str(name)
+
+    return default_preset
+
+
+def wrap_stamp(original: Callable[..., Any]) -> Callable[..., Any]:
+    def stamp(event: Any, envelope: Any) -> None:
+        original(event, envelope)
+        preset = getattr(event, "_moa_preset", None)
+        if isinstance(preset, ExplicitPreset):
+            envelope["moa_turn_v1"][_SELECTION] = preset.policy
+
+    return stamp
+
+
+def wrap_restore(original: Callable[..., Any]) -> Callable[..., Any]:
+    def restore(envelope: Any, event: Any) -> None:
+        original(envelope, event)
+        saved = envelope.get("moa_turn_v1")
+        if saved and _SELECTION in saved:
+            preset = ExplicitPreset(saved["preset"])
+            preset.policy = saved[_SELECTION]
+            event._moa_preset = preset
+        elif saved and state.enabled():
+            event._moa_preset = ExplicitPreset.capture(saved["preset"])
+
+    return restore
+
+
+def wrap_local(original: Callable[..., Any]) -> Callable[..., Any]:
+    def local(override: Any, model: Any, runtime_kwargs: Any, config: Any) -> Any:
+        resolved, runtime = original(override, model, runtime_kwargs, config)
+        name = override.get("model")
+        if isinstance(name, ExplicitPreset):
+            if name != resolved or runtime.get("provider") != "moa":
+                raise MoaReferenceOutage(("policy_changed",), 0, 0)
+            return name, runtime
+        return resolved, runtime
+
+    return local
+
+
+def wrap_cli(original: Callable[..., Any]) -> Callable[..., Any]:
+    def command(self: Any, cmd_original: str) -> Any:
+        result = original(self, cmd_original)
+        if getattr(self, "_pending_moa_disable_after_turn", False) and self.provider == "moa" and state.enabled():
+            self.model = ExplicitPreset.capture(self.model)
+        return result
+
+    return command
 
 
 def _refresh_cached_destination(slot: dict[str, Any], provider: dict[str, Any]) -> None:
@@ -104,20 +250,24 @@ def _refresh_cached_destination(slot: dict[str, Any], provider: dict[str, Any]) 
     key = (hermes_home_key(), slot["provider"], slot["model"])
     with lock:
         entry = cache.get(key)
-    if not entry:
-        return
-    cached = entry[1]
+    cached = entry[1] if entry else {}
     urls = {str(provider[k]).rstrip("/") for k in ("api", "base_url") if provider.get(k)}
     previous = str(cached.get("base_url") or "").rstrip("/")
     mode = provider.get("api_mode")
-    if (not urls or urls == {previous}) and (not mode or mode == cached.get("api_mode")):
+    if urls and (not entry or (urls == {previous} and (not mode or mode == cached.get("api_mode")))):
         return
-    # The host TTL spans turns. Recheck aliases without holding its non-reentrant lock.
+
+    # A missing custom record can coexist with a warm Hermes route. Resolve outside its non-reentrant lock.
     try:
         current = provider_runtime(slot["provider"], slot["model"])
     except Exception as exc:
+        if not entry and getattr(exc, "code", None) != "invalid_provider":
+            return
+        with lock:
+            if entry is not None and cache.get(key) is entry:
+                del cache[key]
         raise MoaReferenceOutage(("invalid_route",), 0, 0) from exc
-    if any(current.get(field) != cached.get(field) for field in ("base_url", "api_mode")):
+    if entry and any(current.get(field) != cached.get(field) for field in ("base_url", "api_mode")):
         with lock:
             if cache.get(key) is entry:
                 del cache[key]
@@ -134,8 +284,8 @@ def _signature(host: dict[str, Any], preset: Preset, config: dict[str, Any]) -> 
         record = providers.get(provider)
         if record is None and provider.isdecimal():
             record = providers.get(int(provider))
+        _refresh_cached_destination(slot, record if isinstance(record, dict) else {})
         if isinstance(record, dict):
-            _refresh_cached_destination(slot, record)
             endpoints.append([provider, *(record.get(k) for k in ("api", "base_url", "api_mode"))])
     selection = [preset.name, preset.values, endpoints, (host.get("moa") or {}).get("privacy_filter")]
     return hashlib.sha256(json.dumps(selection, sort_keys=True, default=str).encode()).hexdigest()

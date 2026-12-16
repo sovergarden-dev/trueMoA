@@ -23,13 +23,13 @@ def _wrap_fanout_cache_key(original: Callable[..., Any]) -> Callable[..., Any]:
         config = state.for_preset(self.preset_name)
         request = routes.pending.get()
         if request is not None:
-            if preset != request.preset.values or reference_models != request.preset.advisors:
+            if routes.parse(self.preset_name, preset).values != request.preset.values or reference_models != request.preset.advisors:
                 raise MoaReferenceOutage(("policy_changed",), 0, 0)
             selection = request.signature
         else:
             selection = json.dumps([preset.get("aggregator"), reference_models, preset.get("fanout")], sort_keys=True, default=str)
-        turn = routes.turn_id(getattr(self, "_agent", None))
-        policy = (_policy(config), selection, turn)
+        agent = getattr(self, "_agent", None)
+        policy = (_policy(config), selection, routes.turn_id(agent), getattr(agent, "session_id", ""), getattr(self, "_true_moa_classic", ""))
         if getattr(self, "_true_moa_policy", None) != policy:
             self._ref_cache_key = None
             self._ref_cache_outputs = []
@@ -102,7 +102,11 @@ def _wrap_trim_messages_for_reference(original: Callable[..., Any]) -> Callable[
     ) -> list[dict[str, Any]]:
         batch = attempts.current_batch.get()
         config = batch.config if batch else state.load()
-        if config["enabled"] and config.get("concise_advisory"):
+        if config["enabled"] and config.get("advisor_mode") == "strategic" and batch:
+            from .review import SYSTEM
+
+            messages = [{"role": "system", "content": SYSTEM}, *[row for row in messages if row.get("role") != "system"]]
+        elif config["enabled"] and config.get("concise_advisory"):
             messages = optimize.apply_concise_system_prompt(messages)
 
         if not config["enabled"] or not config.get("chunked_context_trim", True):

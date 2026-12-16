@@ -6,9 +6,11 @@ import contextlib
 import importlib
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import copy_context
 from typing import Any
 
 from . import attempts, i18n, optimize, report, routes, state
@@ -25,14 +27,14 @@ logger = logging.getLogger(__name__)
 
 _SLICE = 0.1
 _LIVENESS_TOUCH_INTERVAL_S = 10.0
-_INTERRUPTED_SENTINEL = "[skipped: interrupted by user]"
+INTERRUPTED_SENTINEL = "[skipped: interrupted by user]"
 
 
 def _is_interrupted(agent: Any, outputs: list[tuple[str, str, Any]] | None = None) -> bool:
     if agent is not None and bool(getattr(agent, "_interrupt_requested", False)):
         return True
     if outputs:
-        return any(str(text).strip() == _INTERRUPTED_SENTINEL for _lbl, text, _acct in outputs)
+        return any(str(text).strip() == INTERRUPTED_SENTINEL for _lbl, text, _acct in outputs)
     return False
 
 
@@ -151,6 +153,7 @@ def _run_gated_fanout(
     on_outage_record: Callable[[dict[str, Any]], None] | None = None,
     ref_messages: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
+    remaining_calls: Callable[[], int] | None = None,
 ) -> tuple[list[tuple[str, str, Any]], int, bool]:
     """Shared selective-retry, secondary-cascade, quorum and interruptible-sleep engine."""
     is_failed = getattr(moa_loop, "_is_failed_reference")
@@ -185,6 +188,13 @@ def _run_gated_fanout(
 
     while True:
         if decision.deadline is not None and time.monotonic() >= decision.deadline:
+            healthy = sum(item is not None for item in decision.resolved)
+            if remaining_calls is not None and healthy:
+                report.event("advisor_turn", preset=preset_name, turn=turn, attempts=dispatched, rounds=attempt,
+                             retry_calls=retry_calls, healthy=healthy, total=decision.total_slots,
+                             outcome="quorum" if healthy >= decision.required_healthy else "halt",
+                             elapsed_ms=round((time.monotonic() - started) * 1000))
+                return decision.assemble_outputs(), attempt, False
             if on_failure_purge is not None:
                 on_failure_purge()
             report.event("reference_outage", turn=turn, preset=preset_name, failed=["elapsed_budget"], attempts=dispatched)
@@ -200,9 +210,21 @@ def _run_gated_fanout(
         before = list(decision.pending_indices)
         batch_slots = [decision.slots[i] for i in before]
         active = [s for s in batch_slots if not decision.cooldown_s or not attempts.cooldowns.remaining(_slot_identity(s))]
+        advisor_mode = "strategic" if config.get("advisor_mode") == "strategic" else "classic"
         batch_start = time.monotonic()
+        attempt_ids: dict[int, str] = {}
         try:
+            dispatched_slots: dict[str, tuple[int, int, bool, str]] = {}
+            for index, slot in zip(before, batch_slots, strict=True):
+                if slot in active:
+                    aid = uuid.uuid4().hex
+                    attempt_ids[index] = aid
+                    dispatched_slots[slot_label_fn(slot)] = (
+                        index, calls_per_slot[index] + 1, slot != decision.primary_slots[index], aid,
+                    )
+            interrupted = _interrupted_recorder(preset_name, turn, dispatched_slots, advisor_mode=advisor_mode)
             with attempts.capture(aggregator, config, decision.deadline, reserved) as batch:
+                batch.interrupted = interrupted
                 raw = iter(run_batch(active) if active else [])
                 batch_outputs = [
                     next(raw, (slot_label_fn(s), "[failed: missing response]", None)) if s in active
@@ -222,11 +244,15 @@ def _run_gated_fanout(
         batch_ms = round((time.monotonic() - batch_start) * 1000)
 
         if _is_interrupted(agent, batch_outputs):
+            for label, text, accounting in batch_outputs:
+                if text != INTERRUPTED_SENTINEL:
+                    interrupted(label, accounting)
             if on_failure_purge is not None:
                 on_failure_purge()
             report.event("gate_interrupted", turn=turn, preset=preset_name, attempt=attempt + 1)
             raise InterruptedError("MoA reference fan-out interrupted by user")
 
+        expired = decision.deadline is not None and time.monotonic() >= decision.deadline
         guard_empty = bool(config.get("guard_empty_responses", True))
         batch_items: list[tuple[str, str, Any, bool]] = []
         delays: dict[int, float] = {}
@@ -253,18 +279,23 @@ def _run_gated_fanout(
                 retry = calls_per_slot[slot_idx] > 1
                 retry_calls += int(retry)
                 outcome = "empty" if rejected_empty else "failed" if item_fail else "ok"
-                if sample.late:
+                if sample.late or (expired and sample.elapsed_ms is None):
                     outcome = "late"
-                _emit_reference_telemetry(
-                    preset_name=preset_name, slot_idx=slot_idx, output=out, ref_messages=ref_messages or [],
-                    latency_ms=sample.elapsed_ms if sample.elapsed_ms is not None else batch_ms,
-                    measured=sample.elapsed_ms is not None, facade_id=id(progress_owner) if progress_owner else 0,
-                    outcome=outcome, retry_batch=retry and not retry_batch,
-                    turn=turn, attempt=calls_per_slot[slot_idx], status_code=sample.status_code,
-                    backup=slot != decision.primary_slots[slot_idx],
-                )
+                    item_fail = True
+                    txt = "[failed: late advisor response]"
+                    out = (lbl, txt, acct)
+                if interrupted.claim(slot_label_fn(slot)):
+                    _emit_reference_telemetry(
+                        preset_name=preset_name, slot_idx=slot_idx, output=out, ref_messages=ref_messages or [],
+                        latency_ms=sample.elapsed_ms if sample.elapsed_ms is not None else batch_ms,
+                        measured=sample.elapsed_ms is not None, facade_id=id(progress_owner) if progress_owner else 0,
+                        outcome=outcome, retry_batch=retry and not retry_batch,
+                        turn=turn, attempt=calls_per_slot[slot_idx], status_code=sample.status_code,
+                        backup=slot != decision.primary_slots[slot_idx],
+                        advisor_mode=advisor_mode, attempt_id=attempt_ids.get(slot_idx, uuid.uuid4().hex),
+                    )
                 retry_batch = retry_batch or retry
-                if decision.cooldown_s and not sample.late:
+                if decision.cooldown_s and outcome != "late":
                     if not item_fail:
                         attempts.cooldowns.update(_slot_identity(slot), 0)
                     elif decision.failures[slot_idx] + 1 >= decision.fallback_trigger:
@@ -275,15 +306,16 @@ def _run_gated_fanout(
             else:
                 batch_items.append((lbl, txt, out, item_fail))
         dispatched += int(batch_called)
-        step = decision.evaluate_batch(batch_items, attempt_num=attempt + 1, retry_delays=delays)
+        step = decision.evaluate_batch(batch_items, attempt_num=attempt + 1, retry_delays=delays,
+                                      remaining_calls=remaining_calls() if remaining_calls else None)
         if step["action"] != "retry":
             report.event("advisor_turn", preset=preset_name, turn=turn, attempts=dispatched, rounds=attempt + 1,
                          retry_calls=retry_calls,
                          healthy=sum(item is not None for item in decision.resolved), total=decision.total_slots,
-                         outcome="halt" if step["action"] == "abort" else "quorum" if step["quorum"] else "accepted",
+                         outcome="halt" if step["action"] in ("partial", "abort") else "quorum" if step["quorum"] else "accepted",
                          elapsed_ms=round((time.monotonic() - started) * 1000))
 
-        if step["action"] == "accept":
+        if step["action"] in ("accept", "partial"):
             if step["quorum"]:
                 if on_failure_purge is not None:
                     on_failure_purge()
@@ -391,21 +423,71 @@ def _wait_for_retry(
     return result
 
 
+class _InterruptedRecorder:
+    def __init__(
+        self, preset: str, turn: str, pending: dict[str, tuple[int, int, bool, str]], *, advisor_mode: str = "classic",
+    ) -> None:
+        self._preset = preset
+        self._turn = turn
+        self._pending = pending
+        self._advisor_mode = advisor_mode
+        self._lock = threading.Lock()
+        self._context = copy_context()
+        self._retry_recorded = False
+
+    def claim(self, label: str) -> bool:
+        with self._lock:
+            return self._pending.pop(label, None) is not None
+
+    def __call__(self, label: str, accounting: Any) -> bool:
+        with self._lock:
+            slot = self._pending.pop(label, None)
+            if slot is None:
+                return False
+            index, attempt, backup, attempt_id = slot
+            retry_batch = attempt > 1 and not self._retry_recorded
+            self._retry_recorded |= retry_batch
+        tokens = report.measured_usage(getattr(accounting, "usage", None))
+        price = report.known_price(getattr(accounting, "cost_status", None), getattr(accounting, "cost_usd", None))
+        self._context.copy().run(
+            report.event, "reference_call", preset=self._preset, label=label, turn=self._turn, slot_index=index,
+            attempt=attempt, backup=backup, retry_batch=retry_batch, outcome="late", latency_source="unknown",
+            advisor_mode=self._advisor_mode, role="advisor", attempt_id=attempt_id,
+            usage_reported=report.has_tokens(tokens), **tokens, **price,
+        )
+        return True
+
+
+def _interrupted_recorder(
+    preset: str, turn: str, pending: dict[str, tuple[int, int, bool, str]], *, advisor_mode: str = "classic",
+) -> _InterruptedRecorder:
+    return _InterruptedRecorder(preset, turn, pending, advisor_mode=advisor_mode)
+
+
+def wrap_interrupted(original: Callable[..., Any]) -> Callable[..., Any]:
+    def settle(futures: Any, results: Any, reference_models: Any, late_accounting_sink: Any) -> Any:
+        batch = attempts.current_batch.get()
+        if batch is None or batch.config.get("advisor_mode") == "strategic" or batch.interrupted is None:
+            return original(futures, results, reference_models, late_accounting_sink)
+        record = batch.interrupted
+
+        def late(label: str, accounting: Any) -> None:
+            if record(label, accounting) and late_accounting_sink is not None:
+                late_accounting_sink(label, accounting)
+
+        return original(futures, results, reference_models, late)
+
+    return settle
+
+
 def _emit_reference_telemetry(
     *, preset_name: str, slot_idx: int, output: tuple[str, str, Any], ref_messages: list[dict[str, Any]],
     latency_ms: int, measured: bool, facade_id: int, outcome: str, turn: str, attempt: int, status_code: int | None,
-    backup: bool, retry_batch: bool,
+    backup: bool, retry_batch: bool, advisor_mode: str = "classic", attempt_id: str = "",
 ) -> None:
     scope_key = f"{preset_name}:f{facade_id}" if facade_id else preset_name
     lbl, _, acct = output
-    raw_usage = getattr(acct, "usage", None) if acct is not None else None
-    usage_dict = {
-        "input_tokens": int(getattr(raw_usage, "input_tokens", 0) or 0),
-        "cache_read_tokens": int(getattr(raw_usage, "cache_read_tokens", 0) or 0),
-        "cache_write_tokens": int(getattr(raw_usage, "cache_write_tokens", 0) or 0),
-        "output_tokens": int(getattr(raw_usage, "output_tokens", 0) or 0),
-        "reasoning_tokens": int(getattr(raw_usage, "reasoning_tokens", 0) or 0),
-    }
+    usage_dict = report.measured_usage(getattr(acct, "usage", None))
     sent_msgs = getattr(acct, "messages", None) if acct is not None else None
     msg_list = list(sent_msgs) if isinstance(sent_msgs, list) else list(ref_messages)
     prov_name = str(getattr(acct, "provider", "") or "") if acct is not None else ""
@@ -422,8 +504,12 @@ def _emit_reference_telemetry(
         scope_key=scope_key,
     )
     price = report.known_price(getattr(acct, "cost_status", None), getattr(acct, "cost_usd", None))
-    report.event("reference_call", **tel, turn=turn, attempt=attempt, outcome=outcome, backup=backup, retry_batch=retry_batch,
-                 status_code=status_code, latency_source="worker" if measured else "batch", **price)
+    report.event(
+        "reference_call", **tel, turn=turn, attempt=attempt, outcome=outcome, backup=backup, retry_batch=retry_batch,
+        status_code=status_code, latency_source="worker" if measured else "batch",
+        advisor_mode=advisor_mode, role="advisor", attempt_id=attempt_id or uuid.uuid4().hex,
+        usage_reported=report.has_tokens(usage_dict), **price,
+    )
 
 
 def _wrap_run_fanout(original: Callable[..., Any]) -> Callable[..., Any]:

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,21 +69,47 @@ def isolated_environment(retries: int = 13) -> Iterator[dict[str, str]]:
             "reference_models": [{"provider": "openai", "model": "gpt-4o-mini", "enabled": True}],
             "aggregator": {"provider": "openai", "model": "gpt-4o"},
         }
-        config = {"agent": {"api_max_retries": retries}, "moa": {"default_preset": "offline", "presets": {"offline": preset}}}
+        config = {
+            "agent": {"api_max_retries": retries},
+            "moa": {"default_preset": "offline", "presets": {"offline": preset}},
+            "providers": {"apo": {"api": "http://127.0.0.1:1/v1", "api_mode": "chat_completions", "key_env": "MOA_TEST_KEY"}},
+        }
+        env["MOA_TEST_KEY"] = "offline-fixture"
         (app / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         (data / "state.json").write_text("{}", encoding="utf-8")
         yield env
 
 
+def verify_core_sources() -> None:
+    core = Path(os.environ["PYTHONPATH"].split(os.pathsep)[0]).resolve()
+    packages = {"agent", "hermes_cli", "gateway", "tools", "hermes_agent", "approval"}
+    for name, module in tuple(sys.modules.items()):
+        origin = getattr(module, "__file__", None)
+        if origin and name.partition(".")[0] in packages and not Path(origin).resolve().is_relative_to(core):
+            raise RuntimeError(f"Hermes module outside the selected checkout: {name}")
+
+
 def run(*, retries: int = 13, http: bool = False) -> dict[str, Any]:
     with isolated_environment(retries) as env:
-        child = _HTTP_CHILD if http else _CHILD
+        body = _HTTP_CHILD if http else _CHILD
+        child = f"""from true_moa.offline import verify_core_sources
+try:
+{textwrap.indent(body, '    ')}
+finally:
+    verify_core_sources()
+"""
         try:
             process = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", "-c", child], cwd=_ROOT, env=env,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                [sys.executable, "-S", "-B", "-X", "utf8", "-c", child], cwd=_ROOT, env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120 if http else 90,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            output = exc.stdout or b""
+            lines = output.decode("utf-8", "replace").splitlines() if isinstance(output, bytes) else output.splitlines()
+            progress = [line for line in lines if line.startswith(("PASS  ", "FAIL  ", "TIMING "))]
+            last = progress[-1] if progress else "no completed checks"
+            raise RuntimeError(f"True MoA isolated check timed out after {exc.timeout}s. Last progress: {last}") from exc
+        except OSError as exc:
             raise RuntimeError("Could not complete the isolated True MoA check") from exc
         lines = process.stdout.splitlines()
         passed = [line for line in lines if line.startswith("PASS  ")]
