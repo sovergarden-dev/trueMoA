@@ -43,8 +43,48 @@ const STORAGE_STATUSBAR_KEY = 'showStatusbarChip'
 const $showStatusbarChip = atom(true)
 let updatePaletteLanguage = () => {}
 
+const BACKUP_FIELDS = ['enable_secondary_fallback', 'secondary_reference_model']
+const statusKey = profile => [...QUERY_ROOT, profile || 'default', 'status', 'compact']
+
+function profileStatus(snapshot) {
+  return {
+    enabled: snapshot.settings.enabled,
+    language: snapshot.settings.language,
+    installed: snapshot.status.installed,
+    ready: snapshot.doctor.ready,
+    capabilities: snapshot.doctor.capabilities,
+    has_warnings: snapshot.doctor.has_warnings
+  }
+}
+
 const COPY = {
   en: {
+    advisorMode: 'Advisor mode',
+    advisorModeHelp: 'Classic MoA follows the preset cadence. Strategic Advisor lets the worker consult on demand and reviews decisions, contradictions, and repeated failures.',
+    strategic: 'Strategic Advisor',
+    strategicNative: 'Strategic Advisor requires the in-process Hermes integration.',
+    strategicNativePresets: presets => `Strategic Advisor is configured on preset(s) ${presets}, which require in-process Hermes integration.`,
+    worker: 'Worker',
+    reviewers: 'Advisors',
+    roleHelp: 'Edit these models in the Hermes MoA preset.',
+    advisorBudget: 'Advisor calls per turn',
+    callHelp: 'Each advisor, retry, and backup counts. Leave enough calls for enabled checkpoints.',
+    callRange: 'Enter a whole number from 0 to 32.',
+    simulate: 'Simulate advisor calls',
+    simulateHelp: 'Estimate advisor input without calling advisors. The worker still runs. Simulation cannot approve enabled release checkpoints.',
+    decisions: 'Review decisions and repeated failures',
+    decisionsHelp: 'Consult advisors on design choices, contradictions, irreversible database migrations, and repeated tool failures.',
+    beforeRelease: 'Require pre-release review',
+    afterRelease: 'Independent post-release review',
+    beforeHelp: 'Opt-in. Structured releases require verified tests, CI, and APPROVE. Recognized shell release commands run pre-release checks and request per-command confirmation.',
+    afterHelp: 'Opt-in. Review confirmed structured release receipts in a fresh context. Plain-text or compound shell outputs stay UNCONFIRMED.',
+    reviewSummary: data => `Strategic Advisor · ${data.calls || 0} calls · ${data.findings || 0} objections · ${data.resolved || 0} objections resolved`,
+    reviewEstimate: n => `≈ ${n} input tokens`,
+    taskUsage: row => `${row.task_calls ?? '—'} ${row.task_calls === 1 ? 'call' : 'calls'} this turn · ${row.task_input_tokens ?? '—'} in / ${row.task_output_tokens ?? '—'} out · ${row.task_reasoning_tokens ?? '—'} reasoning`,
+    usageCoverage: (known, calls) => 'Token data for ' + known + '/' + calls + ' calls',
+    unknownCost: 'Price unavailable',
+    reviewStages: { decision: 'Decision', risk: 'Risk', consult: 'Consultation', contradiction: 'Contradiction', repeated_failure: 'Repeated failure', before_release: 'Before release', after_release: 'After release' },
+    verdictLabels: { APPROVE: 'APPROVE', REVISE: 'REVISE', NEED_EVIDENCE: 'NEED_EVIDENCE', BLOCK: 'BLOCK', ESCALATE: 'ESCALATE', SIMULATED: 'SIMULATED', UNCONFIRMED: 'UNCONFIRMED', BUDGET: 'BUDGET', UNAVAILABLE: 'UNAVAILABLE' },
     scope: 'Settings for',
     global: 'Profile defaults',
     inherit: 'This preset inherits every setting you leave at its profile default.',
@@ -52,12 +92,24 @@ const COPY = {
     reset: 'Restore defaults',
     inheritField: 'Use profile default',
     inheritLabel: title => 'Use profile default for ' + title,
-    confirmReset: 'Reset this preset',
+    pairHint: 'This would leave failover enabled without a backup. Restore both profile defaults?',
+    restorePair: 'Restore both backup settings',
+    previewTitle: 'Retry preview',
+    consultPreview: 'Consultation per advisor',
+    releasePreview: 'Pre-release per advisor',
+    previewCount: (count, wait) => count + (count === 1 ? ' attempt' : ' attempts') + ' · ' + wait + ' s of waiting',
+    previewElapsed: 'The next wait would reach the advisor time limit.',
+    previewWait: 'The retry wait limit shortens this schedule.',
+    previewCalls: 'The preview uses a fresh turn budget and reserves enabled post-release calls for pre-release checks.',
+    previewHelp: 'Assumes immediate temporary failures, no backup switch and no provider delay.',
     cancel: 'Cancel',
+    confirmReset: 'Reset this preset',
     globalGate: 'The main protection switch and language apply to the whole profile.',
     success: 'Success',
     recovery: 'Recovered after retry',
     backupAttempts: 'Backup attempts',
+    tokenTotals: 'Tokens in / out',
+    legacyUsage: n => 'Unverified token zeros in ' + n + (n === 1 ? ' older call' : ' older calls'),
     spend: 'Advisor cost',
     included: 'Included',
     est: 'Estimate',
@@ -76,7 +128,7 @@ const COPY = {
     elapsed: "Advisor time budget (seconds)",
     elapsedHelp: "Includes requests and retry waits. Late results are discarded. Set 0 to disable.",
     cooldown: "Pause a repeatedly failing model (seconds)",
-    cooldownHelp: "After the failure threshold, pause for 1–3600 seconds before probing again. Set 0 to disable.",
+    cooldownHelp: "After the failure threshold, pause for 1-3600 seconds before probing again. Set 0 to disable.",
     addModel: "Add from Hermes",
     moveUp: "Move up",
     moveDown: "Move down",
@@ -95,7 +147,7 @@ const COPY = {
     historyError: 'Could not load this period.',
     timing: (planned, actual) => 'Planned wait ' + planned + ' s' + (actual == null ? '' : ' · actual ' + actual / 1000 + ' s'),
     nextRetry: 'Provider retry time',
-    effective: (name, count) => name + ' · ' + count + (count === 1 ? ' attempt' : ' attempts'),
+    effective: (name, count, forecast) => name + ' · Configured ' + count + ' · Forecast ' + forecast,
     advanced: 'Backup and cache settings',
     defaultSchedule: 'Profile default schedule',
     timeEstimate: "batch time",
@@ -105,7 +157,7 @@ const COPY = {
     readyCount: "Required / active advisors",
     resultLabels: {"late":"Late response","context_limit":"Task exceeds advisor window","cooldown":"Advisor paused","elapsed_budget":"Advisor time limit reached","ok":"OK","accepted":"Accepted","empty":"Empty or refusal","halt":"Stopped","interrupted":"Cancelled","failed":"Failed","pending":"In progress","quorum":"Quorum met","reused":"Reused advice"},
     pageSubtitle:
-      'Keeps Mixture of Agents answers reliable. Failed advisor models are retried automatically, broken responses never pollute cache, and the turn stops safely instead of letting the main model guess alone.',
+      'Keeps Mixture of Agents answers reliable. Failed advisors retry automatically, broken responses never pollute cache, turns stop safely on outage, and opt-in Strategic Advisor lets the worker consult on demand.',
     badgeArmed: 'Armed',
     badgePaused: 'Paused',
     badgeNative: 'native hooks',
@@ -122,7 +174,9 @@ const COPY = {
     sectionCoreDesc: 'Control how strictly advisor models must respond before the main model writes the final answer.',
     enabledLabel: 'Strict MoA Protection',
     enabledDesc:
-      'Require advisor models to respond before answering. When off, Hermes returns to its default behavior where the main model answers alone if advisors fail.',
+      'Require advisor models to respond before answering. When off, Hermes returns to its default behavior where the aggregator answers alone if advisors fail.',
+    enabledStrategicDesc:
+      'Require working advisors in Classic MoA and enforce Strategic Advisor consultations and enabled release checkpoints.',
     blockSelfLabel: 'Block Main-Model Self-Answering',
     blockSelfDesc:
       'Stop the main aggregator model from quietly answering in place of a failed or rate-limited advisor.',
@@ -206,23 +260,27 @@ const COPY = {
     verdictWarnings: 'Healthy (Warnings)',
     verdictIssues: 'Issues Found',
     checkLabels: {
+      advisor_mode: 'Advisor Mode',
       gate: 'Runtime Gate',
+      legacy_reports: 'Legacy Reports',
       pyproject_pm: 'Workspace Hygiene',
       plugin_data: 'Isolated Data Storage',
       moa_preset: 'MoA Preset & Keys',
+      routing: 'Model Routing',
       fallback: 'Backup Advisor',
       ladder: 'Retry Schedule',
       quorum: 'Advisor Quorum',
+      capabilities: 'Advisor Readiness',
       cache_efficiency: 'Cache & Cost Efficiency'
     },
     telemetryHeading: 'Advisor cache',
-    telemetryEmpty: 'No per-reference telemetry recorded yet. Run any MoA turn to measure live advisor cache hit rates.',
-    kpiCacheHit: 'Ref Cache Hit',
+    telemetryEmpty: 'No per-advisor telemetry recorded yet. Run any MoA turn to measure live advisor cache hit rates.',
+    kpiCacheHit: 'Advisor Cache Hit',
     kpiCallsSaved: 'Steps reused',
-    kpiAvgOutput: 'Avg Out / Call',
+    kpiAvgOutput: 'Avg Out / Measured Call',
     kpiPrefixMatch: 'Avg Prefix Match',
     modelRowMeta: (calls, hitPct, avgOut, latMs) =>
-      `${calls} ${calls === 1 ? "call" : "calls"} · ${hitPct}% hit · ${avgOut} out tok · ${latMs}ms`,
+      `${calls} ${calls === 1 ? 'call' : 'calls'} · ${hitPct}% hit · ${avgOut ?? '—'} out tok · ${latMs == null ? '—' : latMs + ' ms'}`,
     diagLabels: {
       first_call: 'Cold start',
       too_short: '<1024 tok',
@@ -249,6 +307,32 @@ const COPY = {
     paletteToggle: 'True MoA: Toggle Strict Protection On / Off'
   },
   vi: {
+    advisorMode: 'Chế độ cố vấn',
+    advisorModeHelp: 'Classic MoA theo lịch của preset. Cố vấn chiến lược cho phép mô hình làm việc tham vấn khi cần và phản biện quyết định, mâu thuẫn, lỗi lặp lại.',
+    strategic: 'Cố vấn chiến lược',
+    strategicNative: 'Cố vấn chiến lược cần tích hợp trực tiếp trong tiến trình Hermes.',
+    strategicNativePresets: presets => `Cố vấn chiến lược đang bật ở preset ${presets}, cần tích hợp trực tiếp trong tiến trình Hermes.`,
+    worker: 'Mô hình làm việc',
+    reviewers: 'Cố vấn',
+    roleHelp: 'Chỉnh các mô hình này trong preset MoA của Hermes.',
+    advisorBudget: 'Số lần gọi cố vấn mỗi lượt',
+    callHelp: 'Tính cả từng cố vấn, lần thử lại và dự phòng. Dành đủ lượt cho các mốc kiểm tra đã bật.',
+    callRange: 'Nhập số nguyên từ 0 đến 32.',
+    simulate: 'Mô phỏng tham vấn',
+    simulateHelp: 'Ước tính đầu vào mà không gọi cố vấn. Mô hình làm việc vẫn chạy. Mô phỏng không thể duyệt các mốc phát hành đang bật.',
+    decisions: 'Phản biện quyết định và lỗi lặp lại',
+    decisionsHelp: 'Tham vấn cố vấn khi có lựa chọn thiết kế, mâu thuẫn, di trú cơ sở dữ liệu khó đảo ngược hoặc lỗi công cụ lặp lại.',
+    beforeRelease: 'Bắt buộc duyệt trước phát hành',
+    afterRelease: 'Rà soát độc lập sau phát hành',
+    beforeHelp: 'Tùy chọn. Công cụ phát hành có cấu trúc cần kiểm thử, CI đạt và kết luận APPROVE. Lệnh phát hành shell được nhận diện sẽ kiểm tra trước và yêu cầu xác nhận từng lệnh.',
+    afterHelp: 'Tùy chọn. Rà soát biên nhận phát hành có cấu trúc trong ngữ cảnh mới. Đầu ra shell văn bản thuần hoặc lệnh ghép giữ trạng thái chưa xác nhận.',
+    reviewSummary: data => `Cố vấn chiến lược · ${data.calls || 0} lần gọi · ${data.findings || 0} lần yêu cầu sửa hoặc dừng · ${data.resolved || 0} vấn đề đã giải quyết`,
+    reviewEstimate: n => `≈ ${n} token đầu vào`,
+    taskUsage: row => `${row.task_calls ?? '—'} lần gọi trong lượt · ${row.task_input_tokens ?? '—'} token vào / ${row.task_output_tokens ?? '—'} token ra · ${row.task_reasoning_tokens ?? '—'} token suy luận`,
+    usageCoverage: (known, calls) => 'Có số liệu token cho ' + known + '/' + calls + ' lần gọi',
+    unknownCost: 'Chưa có giá',
+    reviewStages: { decision: 'Quyết định', risk: 'Rủi ro', consult: 'Tham vấn', contradiction: 'Mâu thuẫn', repeated_failure: 'Lỗi lặp lại', before_release: 'Trước phát hành', after_release: 'Sau phát hành' },
+    verdictLabels: { APPROVE: 'Chấp thuận (APPROVE)', REVISE: 'Cần sửa (REVISE)', NEED_EVIDENCE: 'Cần bằng chứng (NEED_EVIDENCE)', BLOCK: 'Chặn (BLOCK)', ESCALATE: 'Cần quyết định (ESCALATE)', SIMULATED: 'Mô phỏng (SIMULATED)', UNCONFIRMED: 'Chưa xác nhận (UNCONFIRMED)', BUDGET: 'Hết ngân sách (BUDGET)', UNAVAILABLE: 'Chưa sẵn sàng (UNAVAILABLE)' },
     scope: 'Áp dụng cho',
     global: 'Thiết lập chung',
     inherit: 'Preset này dùng thiết lập chung cho các mục chưa chỉnh riêng.',
@@ -256,12 +340,24 @@ const COPY = {
     reset: 'Dùng lại thiết lập chung',
     inheritField: 'Dùng thiết lập chung',
     inheritLabel: title => 'Dùng thiết lập chung cho ' + title,
-    confirmReset: 'Xác nhận đặt lại',
+    pairHint: 'Thao tác này sẽ bật dự phòng khi chưa có mô hình. Dùng thiết lập chung cho cả hai mục?',
+    restorePair: 'Khôi phục cả hai mục dự phòng',
+    previewTitle: 'Xem trước lịch thử lại',
+    consultPreview: 'Tham vấn mỗi cố vấn',
+    releasePreview: 'Duyệt trước mỗi cố vấn',
+    previewCount: (count, wait) => count + ' lần gọi · chờ ' + wait + ' giây',
+    previewElapsed: 'Khoảng chờ kế tiếp sẽ chạm giới hạn tổng thời gian.',
+    previewWait: 'Giới hạn thời gian chờ rút ngắn lịch này.',
+    previewCalls: 'Dự báo tính từ đầu lượt và dành riêng số lần gọi hậu kiểm khi mốc đó đang bật.',
+    previewHelp: 'Giả định lỗi tạm thời xảy ra ngay, không chuyển dự phòng và nhà cung cấp không yêu cầu chờ thêm.',
     cancel: 'Hủy',
+    confirmReset: 'Xác nhận đặt lại',
     globalGate: 'Công tắc bảo vệ và ngôn ngữ áp dụng cho cả hồ sơ.',
     success: 'Thành công',
     recovery: 'Phục hồi sau thử lại',
     backupAttempts: 'Lần dùng dự phòng',
+    tokenTotals: 'Token vào / ra',
+    legacyUsage: n => 'Có ' + n + ' lượt cũ ghi 0 token chưa xác minh',
     spend: 'Chi phí cố vấn',
     included: 'Đã bao gồm',
     est: 'Ước tính',
@@ -299,7 +395,7 @@ const COPY = {
     historyError: 'Không tải được lịch sử trong khoảng này.',
     timing: (planned, actual) => 'Dự kiến chờ ' + planned + ' giây' + (actual == null ? '' : ' · thực tế ' + actual / 1000 + ' giây'),
     nextRetry: 'Mốc thử lại do nhà cung cấp yêu cầu',
-    effective: (name, count) => name + ' · tối đa ' + count + ' lần gọi',
+    effective: (name, count, forecast) => name + ' · Đã đặt ' + count + ' lần · Dự báo ' + forecast + ' lần',
     advanced: 'Thiết lập dự phòng và bộ nhớ đệm',
     defaultSchedule: 'Lịch mặc định của hồ sơ',
     timeEstimate: "thời gian cả nhóm",
@@ -309,7 +405,7 @@ const COPY = {
     readyCount: "Cố vấn cần có / đang bật",
     resultLabels: {"late":"Phản hồi đến muộn","context_limit":"Yêu cầu vượt giới hạn ngữ cảnh","cooldown":"Cố vấn đang tạm nghỉ","elapsed_budget":"Hết thời gian dành cho cố vấn","ok":"Đạt","accepted":"Đủ cố vấn","empty":"Rỗng hoặc từ chối","halt":"Đã chặn","interrupted":"Đã hủy","failed":"Lỗi","pending":"Đang xử lý","quorum":"Đạt ngưỡng","reused":"Dùng lại ý kiến"},
     pageSubtitle:
-      'Giữ câu trả lời Mixture of Agents luôn đáng tin cậy. Cố vấn gặp lỗi sẽ được tự động thử lại, phản hồi lỗi không bao giờ lưu vào bộ nhớ đệm, và lượt chat dừng an toàn thay vì để mô hình chính tự đoán một mình.',
+      'Giữ câu trả lời Mixture of Agents luôn đáng tin cậy. Cố vấn lỗi được thử lại tự động, phản hồi lỗi không vào bộ nhớ đệm, lượt chat dừng an toàn khi gián đoạn, và chế độ Cố vấn chiến lược cho phép tham vấn khi cần.',
     badgeArmed: 'Đang bật',
     badgePaused: 'Tạm tắt',
     badgeNative: 'hook chính thức',
@@ -326,7 +422,9 @@ const COPY = {
     sectionCoreDesc: 'Kiểm soát mức độ bắt buộc các mô hình cố vấn phải phản hồi trước khi mô hình chính tổng hợp câu trả lời.',
     enabledLabel: 'Bảo vệ MoA nghiêm ngặt',
     enabledDesc:
-      'Bắt buộc các mô hình cố vấn phản hồi thành công trước khi trả lời. Khi tắt, Hermes quay về mặc định (mô hình chính tự trả lời một mình nếu cố vấn lỗi).',
+      'Bắt buộc các mô hình cố vấn phản hồi thành công trước khi trả lời. Khi tắt, Hermes quay về mặc định (mô hình tổng hợp tự trả lời một mình nếu cố vấn lỗi).',
+    enabledStrategicDesc:
+      'Bắt buộc cố vấn phản hồi trong Classic MoA và thực thi tham vấn cùng các mốc phát hành đang bật trong Cố vấn chiến lược.',
     blockSelfLabel: 'Chặn mô hình chính tự đóng giả cố vấn',
     blockSelfDesc:
       'Ngăn mô hình tổng hợp chính âm thầm tự trả lời thay thế khi một mô hình cố vấn gặp lỗi hoặc bị giới hạn tốc độ.',
@@ -410,23 +508,27 @@ const COPY = {
     verdictWarnings: 'Khỏe mạnh (Có lưu ý)',
     verdictIssues: 'Phát hiện vấn đề',
     checkLabels: {
+      advisor_mode: 'Chế độ cố vấn',
       gate: 'Cổng bảo vệ Runtime',
+      legacy_reports: 'Nhật ký cũ',
       pyproject_pm: 'Vệ sinh môi trường PM',
       plugin_data: 'Lưu trữ dữ liệu tách biệt',
       moa_preset: 'Preset MoA & Khóa API',
+      routing: 'Đường gọi mô hình',
       fallback: 'Cố vấn dự phòng',
       ladder: 'Lịch thử lại',
       quorum: 'Ngưỡng cố vấn (Quorum)',
+      capabilities: 'Khả năng cố vấn',
       cache_efficiency: 'Hiệu quả Cache & Chi phí'
     },
     telemetryHeading: 'Bộ nhớ đệm của cố vấn',
     telemetryEmpty: 'Chưa ghi nhận cuộc gọi cố vấn nào. Hãy chạy một lượt MoA để đo tỷ lệ trúng cache thực tế.',
     kpiCacheHit: 'Trúng cache',
     kpiCallsSaved: 'Bước dùng lại',
-    kpiAvgOutput: 'TB Output / lượt',
+    kpiAvgOutput: 'TB token ra / lượt có số liệu',
     kpiPrefixMatch: 'Khớp prefix TB',
     modelRowMeta: (calls, hitPct, avgOut, latMs) =>
-      `${calls} lượt · ${hitPct}% cache · ${avgOut} out tok · ${latMs}ms`,
+      `${calls} lượt · ${hitPct}% cache · ${avgOut ?? '—'} token ra · ${latMs == null ? '—' : latMs + ' ms'}`,
     diagLabels: {
       first_call: 'Khởi đầu lạnh',
       too_short: '<1024 token',
@@ -583,8 +685,20 @@ function OfflineCheck({ ctx, t }) {
   )
 }
 
+function formatUtc(utc, lang) {
+  if (!utc) return ''
+  const date = new Date(utc)
+  return Number.isFinite(date.getTime()) ? date.toLocaleString(lang === 'vi' ? 'vi-VN' : 'en-US') : String(utc)
+}
+
+function formatUsd(raw) {
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return ''
+  return value > 0 && value < 0.000001 ? '<$0.000001' : '$' + value.toFixed(6)
+}
+
 function runSummary(run, t, lang) {
-  const when = run.utc ? new Date(run.utc).toLocaleString(lang === 'vi' ? 'vi-VN' : 'en-US') : ''
+  const when = formatUtc(run.utc, lang)
   const count = run.total != null ? run.healthy + '/' + run.total : ''
   return [when, run.preset, t.resultLabels[run.outcome] || run.outcome, count].filter(Boolean).join(' · ')
 }
@@ -609,7 +723,8 @@ function RunHistory({ runs, t, lang }) {
         h(StatusDot, { tone: call.outcome === 'ok' ? 'good' : 'bad' }),
         h('span', { className: 'break-all font-mono' }, call.label),
         h('span', { className: 'text-muted-foreground' },
-          [t.attempt + ' ' + call.attempt, t.resultLabels[call.outcome], call.status_code, call.latency_ms + ' ms',
+          [t.attempt + ' ' + call.attempt, t.resultLabels[call.outcome] || call.outcome, call.status_code,
+            Number.isFinite(call.latency_ms) ? call.latency_ms + ' ms' : '—',
             call.latency_source === 'batch' && t.timeEstimate].filter(Boolean).join(' · '))
       )),
       ...(run.waits || []).map(wait => h('div', { key: 'wait-' + wait.attempt, className: 'pl-3 py-1 text-muted-foreground tabular-nums' },
@@ -625,15 +740,19 @@ function performanceRows(metrics, t) {
   const priced = metrics.priced_calls || 0
   let cost = '—'
   if (priced) {
-    const value = Number(metrics.cost_usd)
-    const amount = value > 0 && value < 0.000001 ? '<$0.000001' : '$' + value.toFixed(6)
+    const amount = formatUsd(metrics.cost_usd) || '$0.000000'
     cost = metrics.included_calls === priced ? t.included : (metrics.estimated_calls ? t.est + ' ' : '') + amount
     if (priced < metrics.calls) cost += ' (' + priced + '/' + metrics.calls + ' ' + t.priced + ')'
   }
+  const input = metrics.input_calls ? metrics.total_input_tokens : '—'
+  const output = metrics.output_calls ? metrics.total_output_tokens : '—'
+  const tokenTotals = metrics.input_calls || metrics.output_calls ? `${input} / ${output} (${metrics.usage_calls}/${metrics.calls})` : '—'
+  const legacy = metrics.uncertain_usage_calls
   return [
     [t.success, metrics.success_pct == null ? '—' : metrics.success_pct + '% · ' + metrics.classified_calls],
     [t.speed, metrics.timed_calls ? metrics.p50_ms + ' / ' + metrics.p95_ms + ' ms' : '—'],
     [t.backupAttempts, String(metrics.backup_calls || 0)],
+    [t.tokenTotals, legacy ? tokenTotals + ' · ' + t.legacyUsage(legacy) : tokenTotals],
     [t.spend, cost]
   ]
 }
@@ -690,7 +809,7 @@ function HistoryPanel({ ctx, profile, summary, t, lang }) {
   const telKpis = [
     { key: 'hit', label: t.kpiCacheHit, val: telCalls > 0 ? `${Number(refTel.cache_hit_pct || 0).toFixed(1)}%` : '—' },
     { key: 'saved', label: t.kpiCallsSaved, val: String(counters.adaptive_fanout_skipped ?? 0) },
-    { key: 'out', label: t.kpiAvgOutput, val: telCalls > 0 ? String(refTel.avg_output_tokens ?? 0) : '—' },
+    { key: 'out', label: t.kpiAvgOutput, val: String(refTel.avg_measured_output_tokens ?? '—') },
     { key: 'prefix', label: t.kpiPrefixMatch, val: telCalls > 0 ? `${Number(refTel.avg_prefix_match_pct || 0).toFixed(1)}%` : '—' }
   ]
   const telModels = Array.isArray(refTel.by_model) ? refTel.by_model : []
@@ -711,6 +830,26 @@ function HistoryPanel({ ctx, profile, summary, t, lang }) {
       )
     ),
     telemetry && h(Performance, { metrics: refTel, t }),
+    telemetry?.strategic?.reviews > 0 && h('details', { className: 'py-3 text-xs' },
+      h('summary', { className: 'cursor-pointer font-medium' }, t.reviewSummary(telemetry.strategic)),
+      ...telemetry.strategic.recent.map((row, index) => {
+        const priced = Number(row.task_priced || 0)
+        let rowCost = ''
+        if (priced > 0) {
+          const amount = formatUsd(row.task_cost_usd)
+          const label = row.task_included === priced ? t.included : (row.task_estimated ? t.est + ' ' : '') + (amount || '$' + row.task_cost_usd)
+          rowCost = `${label} (${priced}/${row.task_calls})`
+        } else if (row.task_calls) {
+          rowCost = t.unknownCost
+        }
+        return h('div', { key: row.turn || `${row.task}-${row.utc}-${index}`, className: 'py-1 text-muted-foreground' },
+          [row.preset, t.reviewStages[row.stage] || row.stage, t.verdictLabels[row.outcome] || row.outcome,
+            row.outcome === 'SIMULATED' ? t.reviewEstimate(row.estimated_input_tokens) : t.taskUsage(row),
+            row.task_calls > 0 && row.task_usage_calls != null && row.outcome !== 'SIMULATED' && t.usageCoverage(row.task_usage_calls, row.task_calls),
+            rowCost, formatUtc(row.utc, lang)
+          ].filter(Boolean).join(' · '))
+      })
+    ),
     telemetry && h(RunHistory, { runs: telemetry.turns || [], t, lang }),
     telemetry && h(MetricGrid, { items: statItems, className: 'grid grid-cols-2 gap-2 py-3 sm:grid-cols-5' }),
     h(Separator, null),
@@ -726,7 +865,7 @@ function HistoryPanel({ ctx, profile, summary, t, lang }) {
             telModels.length > 1 && h(Select, {
               value: filter || 'all', onValueChange: value => setModel(value === 'all' ? '' : value)
             },
-            h(SelectTrigger, { className: 'w-full' }, h(SelectValue, null)),
+            h(SelectTrigger, { className: 'w-full', 'aria-label': t.allModels }, h(SelectValue, null)),
             h(SelectContent, null,
               h(SelectItem, { value: 'all' }, t.allModels),
               ...telModels.map(item => h(SelectItem, { key: item.label, value: item.label }, item.label))
@@ -748,7 +887,7 @@ function HistoryPanel({ ctx, profile, summary, t, lang }) {
                 h(
                   'div',
                   { className: 'flex items-center gap-2' },
-                  h('span', { className: 'text-muted-foreground' }, t.modelRowMeta(m.calls, m.cache_hit_pct, m.avg_output_tokens, m.avg_latency_ms)),
+                  h('span', { className: 'text-muted-foreground' }, t.modelRowMeta(m.calls, m.cache_hit_pct, m.avg_measured_output_tokens, m.avg_latency_ms)),
                   h(Badge, { variant: badgeVar }, diagText)
                 )
               )
@@ -766,6 +905,12 @@ function TrueMoASettingsPage({ ctx }) {
 
 function overrideGroups(fields, t) {
   const titles = {
+    advisor_mode: t.advisorMode,
+    advisor_budget: t.advisorBudget,
+    simulate_advisor: t.simulate,
+    review_decisions: t.decisions,
+    review_before_release: t.beforeRelease,
+    review_after_release: t.afterRelease,
     block_aggregator_fallback: t.blockSelfLabel,
     min_healthy_references: t.quorumTitle,
     sync_hermes_retries: t.retryModeTitle,
@@ -804,6 +949,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
   const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default', preset], [activeProfile, preset])
   const suffix = preset ? '?preset=' + encodeURIComponent(preset) : ''
   const [confirmReset, setConfirmReset] = useState(false)
+  const [confirmPair, setConfirmPair] = useState(false)
   const stateQuery = useQuery({
     queryKey,
     queryFn: () => ctx.rest('/state' + suffix),
@@ -819,6 +965,12 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
 
   const [ladderDraft, setLadderDraft] = useState('')
   const [backupModelDraft, setBackupModelDraft] = useState('')
+
+  useEffect(() => {
+    if (!preset && snapshot && !stateQuery.isError) {
+      qc.setQueryData(statusKey(activeProfile), profileStatus(snapshot))
+    }
+  }, [qc, activeProfile, preset, snapshot, stateQuery.isError])
 
   useEffect(() => {
     setOptimisticLang(null)
@@ -848,7 +1000,9 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
     onSuccess: ({ data, toastText }) => {
       if ((data.selected_preset || '') === preset) qc.setQueryData(queryKey, data)
       setConfirmReset(false)
-      qc.invalidateQueries({ queryKey: QUERY_ROOT })
+      setConfirmPair(false)
+      if (!data.selected_preset) qc.setQueryData(statusKey(activeProfile), profileStatus(data))
+      if (data.selected_preset || preset) qc.invalidateQueries({ queryKey: [...QUERY_ROOT, activeProfile || 'default'] })
       if (data.reverify && !data.status.installed) host.notifyError(t.badgeFault)
       else if (toastText) host.notify(toastText)
     },
@@ -878,7 +1032,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
         { title: t.errorTitle, description: errMsg },
         h(
           'div',
-          { className: 'flex justify-center' },
+          { className: 'flex justify-center gap-2' },
           h(Button, { size: 'sm', onClick: () => void stateQuery.refetch() }, t.retryLoadBtn),
           preset && h(Button, { size: 'sm', onClick: () => setPreset('') }, t.back)
         )
@@ -887,11 +1041,18 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
   }
 
   const gateStatus = snapshot?.status || {}
+  const nativeCompat = snapshot?.native_compatibility || {}
+  const nativeActive = Boolean(nativeCompat.native_active ?? (gateStatus.mode === 'native_hooks'))
+  const nativeStrategicList = [
+    ...(nativeCompat.strategic_default ? [t.global] : []),
+    ...(Array.isArray(nativeCompat.strategic_overrides) ? nativeCompat.strategic_overrides : [])
+  ]
   const schedule = snapshot?.schedule || { source: 'manual', attempts: 6, effective_ladder: [15, 30, 60, 60, 60], total_sleep_s: 225 }
   const doctor = snapshot?.doctor || { ok: true, has_warnings: false, checks: [] }
   const recent = snapshot?.telemetry?.turns?.[0]
   const enabled = Boolean(settings.enabled)
-  const isArmed = enabled && gateStatus.installed && (doctor.ready ?? doctor.ok) && !stateQuery.isError
+  const strategic = settings.advisor_mode === 'strategic'
+  const isArmed = enabled && gateStatus.installed && (doctor.capabilities?.worker ?? doctor.ready ?? doctor.ok) && !stateQuery.isError
   const backupDirty = backupModelDraft.trim() !== String(settings.secondary_reference_model || '').trim()
   const modeKey =
     Number(settings.custom_retries) > 0 ? 'custom' : settings.sync_hermes_retries ? 'sync' : 'manual'
@@ -974,8 +1135,8 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
           'div',
           { className: 'flex flex-wrap items-center gap-2' },
           h('h2', { className: 'text-base font-semibold text-foreground' }, 'True MoA'),
-          h(Badge, { variant: !enabled ? 'muted' : isArmed ? 'success' : 'destructive' },
-            !enabled ? t.badgePaused : isArmed ? t.badgeArmed : t.badgeFault),
+          h(Badge, { variant: !enabled || (isArmed && doctor.capabilities?.limited) ? 'muted' : isArmed ? 'success' : 'destructive' },
+            !enabled ? t.badgePaused : isArmed ? doctor.capabilities?.label || t.badgeArmed : t.badgeFault),
           h(Badge, { variant: 'outline' }, seamBadgeText)
         ),
         h(
@@ -1006,8 +1167,10 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
       h('p', { className: 'text-xs leading-relaxed text-muted-foreground' }, t.pageSubtitle),
       h('div', { className: 'grid gap-1 text-xs' },
         h('span', null, [t.profile + ' ' + (activeProfile || gateStatus.profile),
-          doctor.preset && t.effective(doctor.preset, doctor.attempts ?? schedule.attempts),
+          doctor.preset && (doctor.capabilities ? doctor.preset : t.effective(doctor.preset,
+            doctor.configured_attempts ?? schedule.attempts, doctor.preview?.attempts ?? doctor.attempts)),
           t.readyCount + ' ' + doctor.required + '/' + doctor.advisors].filter(Boolean).join(' · ')),
+        doctor.capabilities && h('span', null, doctor.capabilities.detail),
         h('span', { className: 'text-muted-foreground' }, recent ? t.latest + ' · ' + runSummary(recent, t, lang) : t.never),
         enabled && !isArmed && h('p', { role: 'alert' }, stateQuery.isError ? t.errorTitle : doctor.checks.find(check => check.level === 'fail')?.detail || t.badgeFault)
       )
@@ -1030,12 +1193,12 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
             ...snapshot.presets.map(name => h(SelectItem, { value: 'preset:' + name, key: name }, name))
           ))
         }),
-        preset && snapshot.overrides.length > 0 && h('div', { className: 'grid gap-2 text-xs text-muted-foreground' },
+        preset && (snapshot.overrides || []).length > 0 && h('div', { className: 'grid gap-2 text-xs text-muted-foreground' },
           h('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
             h('span', { className: 'font-medium' }, t.custom),
             h('div', { className: 'flex items-center gap-2' },
               h(Button, {
-                size: 'sm', variant: 'outline', disabled: busy,
+                size: 'sm', variant: 'outline', disabled: busy || confirmPair,
                 onClick: () => confirmReset ? patchMutation.mutate({ reset: true, toastText: t.savedToast }) : setConfirmReset(true)
               }, confirmReset ? t.confirmReset : t.reset),
               confirmReset && h(Button, { size: 'sm', variant: 'ghost', onClick: () => setConfirmReset(false) }, t.cancel)
@@ -1045,22 +1208,67 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
             h('div', { key: field, className: 'flex flex-wrap items-center justify-between gap-2' },
               h('span', null, title),
               h(Button, {
-                size: 'sm', variant: 'ghost', disabled: busy || confirmReset,
+                size: 'sm', variant: 'ghost', disabled: busy || confirmReset || confirmPair,
                 'aria-label': t.inheritLabel(title),
-                onClick: () => commitPatch({ inherit_fields: [field] })
+                onClick: () => {
+                  if (snapshot.paired_restores?.includes(field)) setConfirmPair(true)
+                  else commitPatch({ inherit_fields: [field] })
+                }
               }, t.inheritField)
+            )
+          ),
+          confirmPair && h('div', { role: 'group', 'aria-label': t.restorePair, className: 'grid gap-2' },
+            h('p', null, t.pairHint),
+            h('div', { className: 'flex flex-wrap gap-2' },
+              h(Button, { size: 'sm', variant: 'outline', disabled: busy, onClick: () => setConfirmPair(false) }, t.cancel),
+              h(Button, { size: 'sm', disabled: busy, onClick: () => commitPatch({ inherit_fields: BACKUP_FIELDS }) }, t.restorePair)
             )
           )
         )
       ),
+      h(ListRow, {
+        title: t.advisorMode,
+        description: nativeActive ? t.advisorModeHelp + ' ' + t.strategicNative : t.advisorModeHelp,
+        action: h(Select, {
+          disabled: busy, value: settings.advisor_mode || 'classic',
+          onValueChange: value => commitPatch({ advisor_mode: value })
+        },
+        h(SelectTrigger, { className: 'w-52', 'aria-label': t.advisorMode }, h(SelectValue, null)),
+        h(SelectContent, null,
+          h(SelectItem, { value: 'classic' }, 'Classic MoA'),
+          h(SelectItem, { value: 'strategic', disabled: nativeActive }, t.strategic)
+        ))
+      }),
+      nativeActive && (strategic || nativeCompat.any_strategic) && h('p', { role: 'alert', className: 'py-2 text-xs' },
+        nativeStrategicList.length ? t.strategicNativePresets(nativeStrategicList.join(', ')) : t.strategicNative),
+      strategic && h(Fragment, null,
+        h('div', { className: 'grid gap-1 py-3 text-xs' },
+          h('div', null, t.worker + ' · ' + (snapshot.worker || '—')),
+          h('div', null, t.reviewers + ' · ' + ((snapshot.reviewers || []).join(', ') || '—')),
+          h('span', { className: 'text-muted-foreground' }, t.roleHelp)
+        ),
+        h(NumericSetting, {
+          title: t.advisorBudget, description: t.callHelp, value: settings.advisor_budget, max: 32,
+          onSave: value => commitPatch({ advisor_budget: value }), t, busy, error: t.callRange
+        }),
+        ...[
+          ['simulate_advisor', t.simulate, t.simulateHelp],
+          ['review_decisions', t.decisions, t.decisionsHelp],
+          ['review_before_release', t.beforeRelease, t.beforeHelp],
+          ['review_after_release', t.afterRelease, t.afterHelp]
+        ].map(([field, label, description]) => h(ToggleRow, {
+          key: field, label, description, checked: Boolean(settings[field]), disabled: busy,
+          onChange: on => commitPatch({ [field]: on })
+        }))
+      ),
       h(ToggleRow, {
         label: t.enabledLabel,
-        description: preset ? t.globalGate : t.enabledDesc,
+        description: preset ? t.globalGate : strategic ? t.enabledStrategicDesc : t.enabledDesc,
         checked: enabled,
         disabled: busy,
         onChange: on => commitPatch({ enabled: on })
       }),
-      h(ToggleRow, {
+      !strategic && h(ToggleRow, {
         label: t.blockSelfLabel,
         description: t.blockSelfDesc,
         checked: Boolean(settings.block_aggregator_fallback),
@@ -1076,7 +1284,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
             disabled: busy, value: String(settings.min_healthy_references ?? 0),
             onValueChange: val => commitPatch({ min_healthy_references: Number(val) })
           },
-          h(SelectTrigger, { className: 'w-60' }, h(SelectValue, null)),
+          h(SelectTrigger, { className: 'w-60', 'aria-label': t.quorumTitle }, h(SelectValue, null)),
           h(
             SelectContent,
             null,
@@ -1157,6 +1365,17 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
           schedule.attempts ?? 1,
           Array.isArray(schedule.effective_ladder) ? schedule.effective_ladder : [],
           schedule.total_sleep_s ?? 0
+        ),
+        schedule.preview && h('div', { className: 'grid gap-1 pt-2' },
+          h('span', { className: 'font-medium text-foreground' },
+            (strategic ? t.consultPreview : t.previewTitle) + ' · ' + t.previewCount(schedule.preview.attempts, Number(schedule.preview.total_sleep_s.toFixed(3)))),
+          schedule.release_preview && h('span', { className: 'font-medium text-foreground' },
+            t.releasePreview + ' · ' + t.previewCount(schedule.release_preview.attempts, Number(schedule.release_preview.total_sleep_s.toFixed(3)))),
+          (schedule.preview.limited_by === 'elapsed' || schedule.release_preview?.limited_by === 'elapsed') && h('span', null, t.previewElapsed),
+          (schedule.preview.limited_by === 'calls' || schedule.release_preview?.limited_by === 'calls') && h('span', null, t.previewCalls),
+          ((schedule.preview.total_sleep_s < schedule.total_sleep_s && !['elapsed', 'calls'].includes(schedule.preview.limited_by)) ||
+            (schedule.release_preview && schedule.release_preview.total_sleep_s < schedule.total_sleep_s && !['elapsed', 'calls'].includes(schedule.release_preview.limited_by))) && h('span', null, t.previewWait),
+          h('span', null, t.previewHelp)
         )
       ),
       h(NumericSetting, {
@@ -1202,7 +1421,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
                     disabled: busy, value: String(settings.fallback_trigger_attempts ?? 2),
                     onValueChange: val => commitPatch({ fallback_trigger_attempts: Number(val) })
                   },
-                  h(SelectTrigger, { className: 'w-52' }, h(SelectValue, null)),
+                  h(SelectTrigger, { className: 'w-52', 'aria-label': t.backupTriggerTitle }, h(SelectValue, null)),
                   h(
                     SelectContent,
                     null,
@@ -1221,7 +1440,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
                     disabled: busy, value: String(currentSticky),
                     onValueChange: val => commitPatch({ fallback_sticky_s: Number(val) })
                   },
-                  h(SelectTrigger, { className: 'w-52' }, h(SelectValue, null)),
+                  h(SelectTrigger, { className: 'w-52', 'aria-label': t.stickyTitle }, h(SelectValue, null)),
                   h(
                     SelectContent,
                     null,
@@ -1237,14 +1456,14 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
         h(
           SectionCard,
           { title: t.sectionSmart, description: t.sectionSmartDesc },
-          h(ToggleRow, {
+          !strategic && h(ToggleRow, {
             label: t.adaptiveLabel,
             description: t.adaptiveDesc,
             checked: Boolean(settings.adaptive_fanout),
             disabled: busy,
             onChange: on => commitPatch({ adaptive_fanout: on })
           }),
-          Boolean(settings.adaptive_fanout) &&
+          !strategic && Boolean(settings.adaptive_fanout) &&
             h(
               Fragment,
               null,
@@ -1257,7 +1476,7 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
                     disabled: busy, value: String(currentInterval),
                     onValueChange: val => commitPatch({ adaptive_max_interval: Number(val) })
                   },
-                  h(SelectTrigger, { className: 'w-48' }, h(SelectValue, null)),
+                  h(SelectTrigger, { className: 'w-48', 'aria-label': t.adaptiveIntervalTitle }, h(SelectValue, null)),
                   h(
                     SelectContent,
                     null,
@@ -1279,14 +1498,14 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
             disabled: busy,
             onChange: on => commitPatch({ chunked_context_trim: on })
           }),
-          h(ToggleRow, {
+          !strategic && h(ToggleRow, {
             label: t.conciseLabel,
             description: t.conciseDesc,
             checked: Boolean(settings.concise_advisory),
             disabled: busy,
             onChange: on => commitPatch({ concise_advisory: on })
           }),
-          h(ToggleRow, {
+          !strategic && h(ToggleRow, {
             label: t.emptyGuardLabel,
             description: t.emptyGuardDesc,
             checked: settings.guard_empty_responses !== false,
@@ -1359,26 +1578,25 @@ function SettingsEditor({ ctx, activeProfile, preset, setPreset }) {
 function TrueMoAStatusbarChip({ ctx }) {
   const showChip = useValue($showStatusbarChip)
   const activeProfile = useValue(host.state.profile)
-  const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default', ''], [activeProfile])
-
   const stateQuery = useQuery({
-    queryKey,
-    queryFn: () => ctx.rest('/state'),
-    enabled: Boolean(showChip),
+    queryKey: statusKey(activeProfile),
+    queryFn: () => ctx.rest('/status'),
     staleTime: 30000,
-    refetchInterval: 60000
+    refetchInterval: showChip ? 60000 : false
   })
 
-  if (!showChip || !stateQuery.data) return null
+  const status = stateQuery.data
+  useEffect(() => {
+    if (status?.language) updatePaletteLanguage(status.language)
+  }, [activeProfile, status?.language])
 
-  const settings = stateQuery.data.settings || {}
-  const doctor = stateQuery.data.doctor || { ok: true, has_warnings: false }
-  const lang = normalizeLang(settings.language)
-  const t = COPY[lang] || COPY.en
-  const enabled = Boolean(settings.enabled)
-  const fault = stateQuery.isError || (enabled && (!(doctor.ready ?? doctor.ok) || !stateQuery.data.status?.installed))
-  const tone = fault ? 'bad' : !enabled ? 'muted' : doctor.has_warnings ? 'warn' : 'good'
-  const tooltip = fault ? t.chipFaultTip : enabled ? t.chipTipArmed : t.chipTipPaused
+  if (!showChip || (!status && !stateQuery.isError)) return null
+  const t = COPY[normalizeLang(status?.language)] || COPY.en
+  const enabled = Boolean(status?.enabled)
+  const capabilities = status?.capabilities
+  const fault = stateQuery.isError || (enabled && (!(capabilities?.worker ?? status.ready) || !status.installed))
+  const tone = fault ? 'bad' : !enabled ? 'muted' : status.has_warnings ? 'warn' : 'good'
+  const tooltip = fault ? t.chipFaultTip : enabled ? capabilities?.detail || t.chipTipArmed : t.chipTipPaused
   return h(
     Tip,
     { label: tooltip },
@@ -1392,7 +1610,7 @@ function TrueMoAStatusbarChip({ ctx }) {
         )
       },
       h(StatusDot, { tone }),
-      h('span', { className: 'tabular-nums' }, fault ? t.chipFault : enabled ? t.chipArmed : t.chipPaused)
+      h('span', { className: 'tabular-nums' }, fault ? t.chipFault : enabled ? capabilities?.label || t.chipArmed : t.chipPaused)
     )
   )
 }
@@ -1435,10 +1653,10 @@ export default {
             keywords: ['moa', 'true-moa', 'strict', 'toggle', 'arm', 'pause'],
             run: () => {
               ctx
-                .rest('/state')
+                .rest('/status')
                 .then(cur => {
-                  const nextEnabled = !cur?.settings?.enabled
-                  const lang = normalizeLang(cur?.settings?.language)
+                  const nextEnabled = !cur.enabled
+                  const lang = normalizeLang(cur.language)
                   syncPalette(lang)
                   return ctx.rest('/settings', { method: 'POST', body: { enabled: nextEnabled } }).then(() => {
                     syncCaches()
@@ -1454,12 +1672,10 @@ export default {
 
     const syncCaches = () => {
       queryClient.invalidateQueries({ queryKey: QUERY_ROOT })
-      ctx.rest('/state').then(cur => syncPalette(cur?.settings?.language)).catch(() => undefined)
     }
 
     updatePaletteLanguage = syncPalette
     syncPalette('en')
-    ctx.rest('/state').then(cur => syncPalette(cur?.settings?.language)).catch(() => undefined)
 
     ctx.onEvent(`plugin.${PLUGIN_ID}.updated`, syncCaches)
     ctx.onEvent(`plugin.${PLUGIN_ID}.settings.changed`, syncCaches)

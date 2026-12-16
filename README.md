@@ -11,7 +11,7 @@
 
 **True MoA** is an in-process, zero-core-modification reliability plugin for [Hermes Agent](https://github.com/NousResearch/Hermes-Agent) (`>=0.23.0`). 
 
-It enforces a **strict fail-closed policy** for Mixture of Agents (MoA): if reference models fail, the aggregator is strictly blocked from acting alone without reference guidance, failed advisories are never cached, and auxiliary clients are barred from impersonating references.
+It enforces a **strict fail-closed policy** for Classic Mixture of Agents (MoA) and adds an opt-in **Strategic Advisor** mode: in Classic mode, failed advisors are retried with warm-pinned backup failover, broken advisories are never cached, and the aggregator is blocked from acting alone; in Strategic mode, the worker runs routine steps directly and consults independent advisors on demand or at selected checkpoints.
 
 ---
 
@@ -69,9 +69,12 @@ flowchart TD
    - **Smart Adaptive Fan-Out (opt-in):** Runs advisors on every user turn, skips redundant mechanical tool-loop steps, and refreshes on tool failures, context shrinkage, large deltas, TTL keepalive, or max step interval.
    - **Prefix-Safe Chunked Trim & Concise Advisory:** Preserves KV prefixes when trimming oversized advisor histories and optionally appends static 3-part formatting instructions.
    - **Empty/Refusal Guard & Sticky Warm Backup:** Retries blank/refusal HTTP 200 responses and keeps healthy backups pinned for a configurable TTL.
-7. **Bilingual Desktop UI, Health Check & Live Control (`en` / `vi`):**
+7. **Bilingual Desktop UI, Preset Overrides & Live Control (`en` / `vi`):**
    - `/true-moa status`, `/true-moa smart`, `/true-moa cache`, `/true-moa doctor`, `/true-moa lang [en|vi]`, `/true-moa on`, `/true-moa off`, `/true-moa report`.
-   - Interactive bilingual panel (`English` default + `Tiếng Việt`) in **Settings > Plugins > True MoA** with progressive retry and smart-caching controls, live Doctor diagnostics, live cache KPI cards, `Ctrl+K` actions, and an optional status-bar indicator.
+   - Interactive bilingual panel (`English` default + `Tiếng Việt`) in **Settings > Plugins > True MoA** with per-preset overrides and inheritance, retry previews, live Doctor diagnostics, advisor cache KPIs, `Ctrl+K` actions, and an optional status-bar indicator.
+8. **Strategic Advisor Mode (opt-in, per-preset):**
+   - Select **Strategic Advisor** per preset so the worker handles routine work directly, calls `true_moa_consult` on demand, and triggers independent reviews on design choices, contradictions, irreversible database migrations, and repeated failures under a hard per-turn call budget.
+   - Optional release checkpoints (`review_before_release`, `review_after_release`, off by default) add structured evidence verification and cooperative shell release guardrails. See [Strategic Advisor Reference](docs/feat/strategic-advisor.md).
 
 ---
 
@@ -124,13 +127,13 @@ Edit True MoA settings in **Settings → Plugins → True MoA**, with slash comm
 | **`block_aggregator_fallback`** | `boolean` | `true` | Prevents the aggregator model from answering reference calls on failure or rate-limit. |
 | **`max_wait_budget_s`** | `number` | `0` | Caps cumulative sleep time between retries (seconds). `0` uses the full ladder. (Does not abort in-flight HTTP requests). |
 | **`max_elapsed_s`** | `number` | `0` | Time budget in seconds for one advisor fan-out, including retries. Each request uses the shorter of the remaining budget and the effective Hermes or preset timeout. Late advice is rejected. Zero disables this budget. |
-| **`cooldown_s`** | `number` | `0` | Pause a model for 1–3600 seconds after `fallback_trigger_attempts` consecutive failures. A later request probes it after the pause. Zero disables cooldown. |
+| **`cooldown_s`** | `number` | `0` | Pause a model for 1-3600 seconds after `fallback_trigger_attempts` consecutive failures. A later request probes it after the pause. Zero disables cooldown. |
 | **`enable_secondary_fallback`** | `boolean` | `false` | **Opt-in.** After repeated primary-reference failures, switch to a secondary reference for the remaining retries. Off by default; the gate stays fail-closed. |
 | **`secondary_reference_model`** | `string` | `""` | Secondary reference in `provider:model` form, or a comma-separated cascade (`p1:m1, p2:m2`). Ignored when the toggle is off or empty. |
 | **`fallback_trigger_attempts`** | `number` | `2` | Failed primary attempts before switching (clamped to `1..10`). |
 | **`fallback_sticky_s`** | `number` | `300` | Seconds (`0..3600`, `0` = off) to keep routing directly to a healthy backup after switching so its prompt cache stays warm. |
 | **`min_healthy_references`** | `number` | `0` | `0` (default) requires **all** enabled references to succeed. `1..8` enables Quorum mode: after retries/fallback exhaust, accepts `>= K` healthy advisors without caching degraded runs (`0` advisors never allowed). |
-| **`adaptive_fanout`** | `boolean` | `false` | **Opt-in.** Refresh advisors on every new user turn, skip redundant mechanical tool-loop iterations, and trigger refreshes on tool errors, compaction, large deltas, or TTL keepalive. |
+| **`adaptive_fanout`** | `boolean` | `false` | In Classic mode, refresh advice on new sessions, new user turns, new tool errors, compaction, large deltas, and TTL keepalive. Checks original tool results before Hermes shortens previews, counts negative `ci`, `tests`, or `artifact_verified` results as errors, ignores benign single-command search/diff exits, and reuses advice on identical retries. |
 | **`adaptive_max_interval`** | `number` | `5` | Maximum tool iterations (`2..20`) before Smart Adaptive Fan-Out forces a fresh advisor check-in. |
 | **`adaptive_cache_keepalive_s`** | `number` | `240` | Seconds (`0..3600`, `0` = off) before forcing an advisor refresh during a long tool loop to keep the provider's 5-minute prefix cache warm. |
 | **`chunked_context_trim`** | `boolean` | `true` | Trim older history toward 75% of the available window. Keep the current task and its tool results together. If those alone exceed the available space, the advisor request stops before sending. |
@@ -139,13 +142,35 @@ Edit True MoA settings in **Settings → Plugins → True MoA**, with slash comm
 | **`ladder`** | `list` | `[15, 30, 60, 60, 60]` | Manual array of sleep intervals (seconds) between retries (used when sync and custom are inactive). |
 | **`preset_overrides`** | `list` | `[]` | A list of `name` and `settings` pairs in `plugins.entries.true-moa.settings`. Omitted fields inherit profile settings. |
 
+Both modes bind each prepared request to its original session and turn, with full sessionless (`session_id=""`) support across request preparation, build, delivery, `true_moa_consult`, and tool hooks. Concurrent sessionless clients stay isolated by client instance and turn ID; supply stable turn IDs when running overlapping tasks.
+
+### Strategic Advisor
+
+In **Settings → Plugins → True MoA → Settings for**, choose a Hermes MoA preset and set **Advisor mode → Strategic Advisor** (Classic MoA remains the default for existing profiles). The preset's aggregator acts as the **Worker** and its enabled references act as **Advisors** in fresh contexts.
+
+| Setting | Default | Effect |
+| --- | :---: | --- |
+| `advisor_mode` | `classic` | Select `strategic` for on-demand consultation and automatic decision/failure reviews. |
+| `advisor_budget` | `4` | Maximum advisor dispatches per user turn (0-32), including retries and backups. Zero disables consultations and blocks enabled release checkpoints. |
+| `simulate_advisor` | `false` | Estimate advisor input tokens (UTF-8 bytes / 4) without calling advisors. The worker still runs. Simulation cannot approve enabled release checkpoints. |
+| `review_decisions` | `true` | Review design choices, contradictions, irreversible database migrations, and repeated tool failures. |
+| `review_before_release` | `false` | **Opt-in.** Require pre-release evidence and `APPROVE` for structured release tools; run pre-release checks and request per-command human approval for recognized shell release commands. |
+| `review_after_release` | `false` | **Opt-in.** Reserve a fresh review batch for confirmed structured release receipts after execution. Plain-text or compound shell output settles as `UNCONFIRMED`. |
+
+- **Core workflow (`review_before_release` / `review_after_release` off by default):** The worker runs routine steps directly and calls `true_moa_consult` (bundling question, options, and evidence) when it needs advice. Advisors return structured verdicts (`APPROVE`, `REVISE`, `NEED_EVIDENCE`, `BLOCK`, `ESCALATE`). Advisor reviews are guidance, never user authorization to publish or roll back. Explicit saved `true` values on upgraded profiles are preserved.
+- **Honest release checkpoint scope (opt-in):** Structured tools (`create_release`, `release_create`, `publish_release`, `deploy`, `publish_package`) require an immutable commit or SHA-256 digest, verified test/CI evidence from recognized verifier tools, and `APPROVE`; post-release confirmation requires an explicit positive terminal receipt (`published: true`, ISO-8601 `published_at`, or terminal state `published`/`released`/`deployed`). Recognized shell release commands (`gh release create`, `docker push`, `docker buildx build --push`, `npm`/`pnpm`/`yarn`/`cargo`/`uv publish`, `twine upload`, tag `git push`) are a **cooperative-agent guardrail, not an unbypassable shell sandbox**: multi-release or ambiguous compound commands are blocked, single commands run pre-release checks without deadlocking package CLIs, and approved shell releases request Hermes human approval via a fresh single-use UUID4 `rule_key`. Note: Hermes operator allow policies (`approvals.cron_mode`, `single_query`, YOLO mode) can auto-approve Hermes approval prompts, whereas advisor vetoes and simulation return hard `block` actions that approval policies cannot bypass.
+- **Native hooks fail-closed:** Strategic Advisor requires in-process Hermes integration. If Hermes enables official `native_hooks`, Strategic presets (in profile defaults or `preset_overrides`) fail closed across status, Doctor, Dashboard, and `moa_fanout_verdict`, while confirmed Classic turns keep running and operators can switch presets back to Classic immediately.
+- **Detailed contract:** See [Strategic Advisor Reference](docs/feat/strategic-advisor.md) for the complete 2×2 checkpoint matrix, verifier provenance allowlists, causal ordering, lock narrowing, and telemetry schema.
+
 ### Profile and preset settings
 
 Under **Settings → Plugins → True MoA → Settings for**, choose **Profile defaults** or a named Hermes preset. The main protection switch and language apply to the profile. Other edits in a preset apply to that preset alone. Select **Use profile default** beside a custom setting to restore inheritance for that item. Retry mode, fixed count and manual waits reset together. **Restore defaults** asks for confirmation before removing every override in this preset. The CLI and slash commands edit profile defaults. The health check uses the selected preset, or the active or default preset in the profile view.
 
-The header shows the preset under inspection, its effective attempt limit and the required and active advisor counts. In the profile editor the retry controls show the inherited defaults. Use `/true-moa status` or `hermes true-moa status` to check the active or default preset. A preset with too few advisors reports **NOT READY** even if all nine integration points are installed.
+If restoring one backup setting would enable failover with an empty list, choose **Restore both backup settings** or **Cancel**. If a preset blocks a change to profile defaults, choose a backup or turn off failover in the named preset first. A warm backup belongs to its profile and preset. Changing the ordered chain or its retention time invalidates the old choice.
 
-Hermes can omit the preset name from a one-shot `/moa` request. True MoA matches the normalized settings against the default preset first, then a unique match. An ambiguous match outside the default uses profile settings.
+The header identifies the preset under inspection and the required and active advisor counts. In Classic, the configured attempts per advisor and the forecast appear together. The forecast assumes immediate failures and applies the time and wait limits. For example, with five attempts and the generated schedule, a five-second limit allows one attempt and a twenty-second limit allows two. Use `/true-moa status` or `hermes true-moa status` to inspect the active or default preset. A preset with too few advisors reports **NOT READY** even if all nine integration points are installed.
+
+True MoA records the preset and its policy for queued one-shot requests. An older unnamed selection can run when its normalized settings identify one preset or all matches have the same effective policy. If the matches differ or the saved policy changes, select the preset again and retry. Explicit `/moa` consultations report exhausted budgets and invalid verdicts. Direct custom configurations remain supported. True MoA rechecks cached routes when a provider or address disappears.
 
 ### Retry precedence
 
@@ -153,9 +178,11 @@ $$\text{custom\_retries} > 0 \;\longrightarrow\; \text{sync\_hermes\_retries: tr
 
 Manual schedules accept 1 to 24 non-negative waits in seconds, including zero and fractional values. An invalid schedule leaves the previous settings in place.
 
+**Retry preview** estimates attempts and total waits for immediate transient failures with no backup switch or provider-requested delay. With 13 configured attempts and a first wait of 10 seconds, an elapsed limit of 5 seconds allows one attempt. A 20-second limit allows two. A wait cap can shorten a delay. Actual request durations and provider responses affect the outcome.
+
 ### Checking a turn
 
-The status chip shows readiness for the current profile. Choose a MoA preset in chat or use `/moa` to request advice. Select today, 7, 30 or 90 days to inspect profile totals and up to 12 recent runs. The history filter reads only the selected period's telemetry.
+The status chip shows readiness for the current profile. Choose a MoA preset in chat or use `/moa` to request advice. Select today, 7, 30 or 90 days to inspect profile totals and up to 12 recent runs. The history filter reads only the selected period's telemetry. The chip reads a compact status. Overlapping reads can reuse a matching health result for three seconds. The request path verifies its own destinations.
 
 Expand a run to see each call's duration, timing source, HTTP status when available and outcome. Retry waits show the planned delay and the measured duration when recorded. A positive `Retry-After` adds the provider's retry time. Use **Stop** to cancel a wait.
 
@@ -163,7 +190,7 @@ Doctor checks for aliases pointing to the same endpoint and model, conflicting b
 
 **Model routing** compares the exact model IDs for the aggregator, enabled advisors and active backups with each provider's saved catalog. A missing ID produces a warning when that catalog contains entries. Check the ID or refresh the catalog in Hermes, then run Doctor again. A dynamic provider can serve models beyond its saved list. Doctor leaves the preset usable and makes no model request for this check.
 
-An explicit HTTP 403 permission denial ends attempts on that route immediately. A generic 403 gets one confirmation retry if the schedule and budgets permit. A second consecutive generic 403 on the same advisor route triggers an eligible backup or a quorum decision. If quorum is impossible, the turn stops before synthesis. Rate limits, proxy challenges, temporary capacity problems and positive Retry-After delays follow the regular retry policy. Each turn and replacement model starts with a fresh count. The status and error details drive this decision. Digits embedded in a request ID do not count as an HTTP status.
+True MoA stops dispatching to a route as soon as Hermes reports an explicit HTTP 403 permission denial. In mock tests with an agent, Hermes 0.23.0 retried a streaming request without streaming, sending two HTTP requests for one dispatch. Versions 0.23.1, 0.23.2 and 1.0.1–1.0.3 sent one. All six sent one without an agent. A generic 403 gets one confirmation retry if the schedule and budgets permit. A second consecutive generic 403 on the same advisor route triggers an eligible backup or a quorum decision. If quorum is impossible, the turn stops before synthesis. Rate limits, proxy challenges, temporary capacity problems and positive Retry-After delays follow the regular retry policy. Each turn and replacement model starts with a fresh count. The status and error details drive this decision. Digits embedded in a request ID do not count as an HTTP status.
 
 Choose a provider and model for the aggregator and each advisor. The in-process gate checks the saved preset before dispatch, including older single-object and JSON-list formats. An incomplete slot, a disabled preset, an empty list or insufficient distinct enabled advisors stops the turn. Select **Re-verify Gate** if a runtime reload leaves methods missing.
 
@@ -220,7 +247,7 @@ hermes true-moa quorum 2
 <a id="architecture"></a>
 ## Architectural Seams & Guarantees
 
-In-process mode verifies nine primary methods and shares their dispatchers across profiles. Additional adapters cover the one-shot request boundary, auxiliary fallback selection and per-worker timing. The last profile releases the dispatchers. With the native verdict and fallback hooks present, Hermes owns retry dispatch and the plugin reports native mode separately.
+In-process mode verifies nine primary methods, shares their dispatchers across profiles, and registers the Strategic tool (`true_moa_consult`) and lifecycle hooks (`pre_tool_call`, `post_tool_call`, `on_session_end`). Additional adapters cover the one-shot request boundary, auxiliary fallback selection, and per-worker timing. The last profile releases the dispatchers. When Hermes exposes official `native_hooks` (`moa_fanout_verdict`, `auxiliary_fallback_policy`), Hermes owns Classic retry dispatch while Strategic presets fail closed until switched back to Classic.
 
 | Seam | Rule & Guarantee |
 | :--- | :--- |
@@ -247,7 +274,7 @@ python -m pytest tests/test_static_contract.py -q -rs
 
 Run `python selftest.py` from the plugin root using a Python environment with Hermes and its dependencies installed. The runner creates a temporary profile with a synthetic preset, blocks outbound calls, and removes the profile on exit. The same probe is available under **Settings → Plugins → True MoA → Test protection offline**.
 
-Run `python tests/http_acceptance.py` in the same environment to exercise Hermes against a local HTTP server on an ephemeral port. The suite checks endpoint changes, opaque request IDs, recovery, timeouts, broken streams, concurrent profile use and interleaved preset saves. The Desktop offline check runs separately with networking blocked.
+Run `python tests/http_acceptance.py` in the same environment to exercise Hermes against a local HTTP server on an ephemeral port. The suite checks endpoint changes, opaque request IDs, recovery, timeouts, broken streams, concurrent profile use and interleaved preset saves. The log shows startup time, elapsed time per case and POST counts for transport scenarios. The fixture skips the Hermes delay between transient retries while retaining the HTTP requests and timeouts. On a 90-second timeout, the error includes the latest available progress. The Desktop offline check runs separately with networking blocked.
 
 CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate integration job pins Hermes 0.23.2 and 1.0.2 by commit and runs both suites on Python 3.14. Each run reports PASS, FAIL and SKIP separately. The native hook cases require both Hermes verdict APIs.
 
@@ -255,17 +282,17 @@ CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate
 
 ### Endurance, Desktop and preset comparison
 
-Run `python tests/soak.py` for 3,000 simulated turns and `python tests/desktop_acceptance.py` for the isolated Electron regression. The Desktop suite requires a built Hermes checkout. Export the 16 English and Vietnamese questions with `python tests/preset_benchmark.py --questions`. Score existing answers with `python tests/preset_benchmark.py --score results.jsonl`. The comparison covers arithmetic, logic, data extraction and code tracing. [Setup and results format](CONTRIBUTING.md#comparing-presets-and-advisors)
+Run `python tests/soak.py` for 3,000 simulated turns and `python tests/desktop_acceptance.py` for the isolated Electron regression. Use `python tests/soak.py --strategic --turns 10000` to exercise interleaved turns, duplicate callbacks, cancellations, and retries. The Desktop suite requires a built Hermes checkout. Export benchmark prompts with `python tests/preset_benchmark.py --questions` (default `true-moa-v1`, or `--suite tool-loop-v1` for multi-step tool loops) and score recorded runs with `python tests/preset_benchmark.py --score results.jsonl`, including optional per-role `worker_usage` and `advisor_usage` token/cost fields. [Setup and results format](CONTRIBUTING.md#comparing-presets-and-advisors)
 
 ## Telemetry & Privacy
 
 **Advisor performance** and `/true-moa cache` summarize the profile. One advisor attempt can involve multiple HTTP requests inside Hermes. Success uses attempts with classified outcomes. Recovery counts completed runs that actually retried an advisor slot and met the required advisor count. Skipping a paused model does not count as a retry. A late response is recorded separately and cannot satisfy the requirement. P50 and P95 use nearest ranks over individually timed attempts. Batch estimates and older rows without timing provenance are excluded from percentiles.
 
-Advisor cost sums known USD amounts from Hermes. Estimates are labeled, subscription coverage is shown as included, and missing prices stay unknown. A fraction such as `1/2 priced` shows the coverage. This total covers advisors only.
+Advisor cost sums known USD amounts from Hermes. Estimates are labeled, subscription coverage is shown as included, and missing prices stay unknown. A fraction such as `1/2 priced` shows the coverage. Every advisor call is tagged with `advisor_mode`, `role="advisor"`, and an `attempt_id` to prevent double counting across normal and late completions. Desktop and `/true-moa cache` average output over measured calls (`avg_measured_output_tokens`, `output_calls`), compute reasoning share over calls reporting both counts (`measured_reasoning_pct`, `reasoning_output_calls`), and mark historical `1.8.1` missing zeros as `uncertain_usage_calls`.
 
 True MoA maintains an append-only, privacy-preserving operational log in `<HERMES_HOME>/plugin-data/true-moa/reports/gate-YYYYMMDD.jsonl` (outside the plugin code directory so Hermes PM environment stamps remain immutable).
 
-A 90-day window includes today and the preceding 89 local dates. During upgrade, True MoA verifies dated log files at their destination before removing the originals. Doctor identifies the old directory if unrelated files or links remain.
+A 90-day window includes today and the preceding 89 local dates. During upgrade, True MoA verifies dated log files at their destination before removing the originals. Doctor identifies the old directory if unrelated files or links remain. A new write separates an unfinished last line from the next event. Readers skip malformed records and non-finite numbers. Token counts and latency values outside the safe integer range for Desktop contribute zero to totals.
 
 - Logs include a random run identifier, timestamps, event names, slot labels, attempt numbers, outcomes, status codes, token counts and durations. Daily totals are cached in memory. Rows from earlier releases still contribute to totals.
 - **Never logs:** Prompts, user message bodies, completions, or authentication credentials.

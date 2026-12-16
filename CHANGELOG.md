@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Add per-preset opt-in **Strategic Advisor** mode (`advisor_mode: strategic`, `advisor_budget`, `simulate_advisor`, `review_decisions`, `true_moa_consult`) so the worker runs routine steps directly and consults independent advisors on demand or for design choices, contradictions, irreversible database migrations, and repeated failures while keeping Classic MoA as the default.
+- Add opt-in **Release Checkpoints** (`review_before_release`, `review_after_release`, both `false` by default; explicit saved `true` preserved on upgrade) with immutable-target and verified test/CI gates for structured release tools plus cooperative shell release guardrails using fresh single-use UUID4 `rule_key` Hermes approval prompts and strict terminal receipt verification (`SHELL_UNVERIFIED` for plain-text or compound shell output).
+- Preview configured retry schedules against elapsed-time, wait-cap, and call-budget limits in Doctor, `/true-moa status`, and Desktop without dispatching model requests, and offer a confirmed paired restore when inheriting one backup field would leave failover enabled without a model.
+- Tag every `reference_call` producer with `advisor_mode`, `role="advisor"`, and `attempt_id` deduplication (`report.summary()["strategic"]["tokens"]`, `reference_telemetry["by_mode"]`), and add per-role usage scoring (`worker_usage`, `advisor_usage`, `cost_status`) and `--suite tool-loop-v1` to `tests/preset_benchmark.py`.
+
+### Changed
+
+- Unify turn lifecycle and full sessionless (`session_id=""`) support across Classic and Strategic paths with immutable turn identities, bounded pinned sessionless tracking, typed `Resolution` outcomes, and safe scoped `close()`.
+- Enforce strict fail-closed `native_hooks` compatibility through one `gate.native_compatibility()` source of truth, transactional prospective validation in `state._save()` across `POST /settings`, `inherit_fields`, and `reset=True` (allowing remediation back to Classic), scoped Classic grants, and `pre_tool_call` protection when release checkpoints are active.
+- Narrow Strategic locking by releasing `group.lock` during advisor HTTP I/O and retry sleeps, backed by a single `Turn.claims` budget ledger, single-flight coalescing, atomic `ReleaseClaim` transitions, and Phase 3 `evidence_gen`/`key_gen`/`seal` revalidation.
+- Unify evidence classification, single-command benign-exit detection, positive verifier provenance allowlists, deterministic causal DAG ordering, deferred blank-`turn_id` withdrawal reconciliation, and live `observe_tool` post-edit freshness witnesses across callbacks and transcript history.
+- Share a compact profile status endpoint between the Desktop status chip and command palette, add Strategic Desktop controls, `native_hooks` warnings, localized check/verdict/cost formatting, and accessibility labels, and remove 5 dead keys from `true_moa/i18n.py`.
+
+### Fixed
+
+- Recheck removed provider routes before reusing cached destinations, isolate warm backups by profile and preset, validate backup edits inside the locked save across all inheriting presets, and preserve one-shot `/moa` policies across direct and queued Hermes Gateway admission.
+- Refresh Classic Adaptive advice on new negative `ci`, `tests`, and `artifact_verified` results before Hermes shortens previews, ignore benign single-command search/diff exits, and reuse assessments on identical retries.
+- Distinguish uncertain historical `1.8.1` token zeros (`uncertain_usage_calls`) from measured zeros, average output and latency strictly over measured and individually timed calls, compute reasoning share over calls reporting both counts, and harden daily JSONL reads against torn lines and non-finite numbers.
+- Fix Desktop `review_decisions` help text reuse, untranslated Vietnamese Doctor check labels (`advisor_mode`, `legacy_reports`), Profile-defaults `enabled` toggle wording in Strategic mode, missing `release_preview` warnings, and `advisors` count propagation in `dashboard/plugin_api.py`.
+
 ## [1.8.1] - 2026-12-13
 
 ### Added
@@ -63,15 +87,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [1.7.1] - 2026-11-25
 
+### Changed
+- Decompose `_FanoutDecisionState.evaluate_batch` into focused single-responsibility helpers (`_score_batch`, `_invalidate_failed_sticky`, `_apply_deferred_sticky`, `_apply_secondary_cascade`, `reset_for_full_retry`) and remove dead `optimize` / `sticky_active_slots` plumbing (`true_moa/gate.py`, `dashboard/plugin_api.py`).
+
 ### Fixed
 - Prevent rejected blank or refusal advisor responses from surviving Hermes `preserved_healthy` filtering and leaking into aggregator context or `_ref_cache_outputs` in `native_hooks` mode by unifying classification in `_classify_reference_output()` and returning `merge_healthy=False` with a clean full-slot retry reset when `guard_empty_responses` rejects output (`true_moa/gate.py`, `selftest.py`).
 - Isolate `PrefixTracker` observations per `(session_id, model_key)` in `handle_post_auxiliary_call` and per `(preset_name, facade_id)` in `_emit_reference_telemetry` so multi-advisor presets and concurrent sessions never overwrite slot `0` and trigger false `miss_model_switched` diagnostics (`true_moa/optimize.py`, `true_moa/gate.py`).
 - Measure single-batch provider latency inside `_wrap_run_fanout` instead of summing retry sleep durations, and clear stale `ADAPTIVE_TRACKER` facade state whenever `adaptive_fanout` is turned off (`true_moa/optimize.py`, `true_moa/gate.py`).
 - Expose degraded `native_hooks` optimization seam attachment (`opt_seams_degraded`, `opt_seams_error`) via `logger.warning`, `gate.status()`, and Doctor `cache_efficiency` diagnostics instead of failing silently at debug level, and keep measured cache telemetry visible alongside warnings (`true_moa/gate.py`, `true_moa/doctor.py`).
 - Localize per-model rows and empty fallbacks cleanly in `/true-moa cache` for both English and Vietnamese (`true_moa/i18n.py`, `true_moa/slash.py`).
-
-### Changed
-- Decompose `_FanoutDecisionState.evaluate_batch` into focused single-responsibility helpers (`_score_batch`, `_invalidate_failed_sticky`, `_apply_deferred_sticky`, `_apply_secondary_cascade`, `reset_for_full_retry`) and remove dead `optimize` / `sticky_active_slots` plumbing (`true_moa/gate.py`, `dashboard/plugin_api.py`).
 
 ---
 

@@ -97,6 +97,12 @@ def _live_modules() -> tuple[Any, Any, Any, Any, Any]:
 
 
 class SettingsPatchBody(BaseModel):
+    advisor_mode: str | None = None
+    advisor_budget: int | None = None
+    simulate_advisor: bool | None = None
+    review_decisions: bool | None = None
+    review_before_release: bool | None = None
+    review_after_release: bool | None = None
     inherit_fields: list[str] | None = None
     language: str | None = None
     enabled: bool | None = None
@@ -131,34 +137,59 @@ def _list_presets(host_config: dict[str, Any]) -> list[str]:
 def build_dashboard_snapshot(days: int = 90, preset: str = "") -> dict[str, Any]:
     """Return current settings, active retry schedule, gate health, doctor report, and counters."""
     doctor_mod, gate_mod, _i18n_mod, report_mod, state_mod = _live_modules()
-    base = state_mod.load()
     host_config = doctor_mod._load_hermes_config()
+    base = state_mod.load(host_config=host_config)
     presets = _list_presets(host_config)
     if preset and preset not in presets:
         raise HTTPException(status_code=404, detail=_i18n_mod.msg("doctor_unknown_preset", lang=base["language"]))
     cfg = state_mod.for_preset(preset, base)
     lang = state_mod.normalize_language(cfg.get("language"))
-    status = gate_mod.status(cfg)
+    active_name, selection = doctor_mod.active_preset(host_config, preset)
+    reviewers = [slot for slot in selection.get("reference_models", []) if slot.get("enabled", True)]
+    status = gate_mod.status(cfg, host_config=host_config, advisors=len(reviewers), base_config=base, selected_preset=preset)
+    native_compat = gate_mod.native_compatibility(base, selected_preset=preset)
     src, attempts = status["ladder_source"], status["ladder_attempts"]
     eff_ladder = status["ladder"]
     telemetry = report_mod.summary(days)
-    active_name, _ = doctor_mod.active_preset(host_config, preset)
+
+    def model_label(slot: dict[str, Any]) -> str:
+        return f"{slot['provider']}:{slot['model']}" if slot.get("provider") and slot.get("model") else ""
+
     health_status = status
     if not preset and state_mod.overrides_for(active_name, base):
-        health_status = gate_mod.status(state_mod.for_preset(active_name, base))
+        health_status = gate_mod.status(
+            state_mod.for_preset(active_name, base),
+            host_config=host_config,
+            advisors=len(reviewers),
+            base_config=base,
+            selected_preset="",
+        )
+    paired = []
+    if preset:
+        if base["enable_secondary_fallback"] and not cfg["secondary_reference_model"]:
+            paired.append("enable_secondary_fallback")
+        if cfg["enable_secondary_fallback"] and not base["secondary_reference_model"]:
+            paired.append("secondary_reference_model")
+    health = doctor_mod.run_structured(lang=lang, config=base, status=health_status, telemetry=telemetry, host_config=host_config, selected=preset)
     return {
         "presets": presets,
         "selected_preset": preset,
+        "worker": model_label(selection.get("aggregator") or {}),
+        "reviewers": [model_label(slot) for slot in reviewers],
         "overrides": list(state_mod.overrides_for(preset, base)),
+        "paired_restores": paired,
         "settings": {key: value for key, value in cfg.items() if key != "preset_overrides"},
         "schedule": {
             "source": src,
             "attempts": attempts,
             "effective_ladder": eff_ladder,
             "total_sleep_s": round(sum(eff_ladder), 2),
+            "preview": status["preview"],
+            "release_preview": status.get("release_preview"),
         },
         "status": status,
-        "doctor": doctor_mod.run_structured(lang=lang, config=base, status=health_status, telemetry=telemetry, host_config=host_config, selected=preset),
+        "native_compatibility": native_compat,
+        "doctor": health,
         "telemetry": telemetry,
         "recent": telemetry["recent"],
     }
@@ -172,20 +203,28 @@ def apply_settings_patch(patch: dict[str, Any], preset: str = "", reset: bool = 
         raise ValueError(i18n_mod.msg("doctor_unknown_preset", lang=base["language"]))
     if reset and (not preset or patch):
         raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="preset"))
+
+    def validate_backup(effective: dict[str, Any]) -> None:
+        _doctor_mod.validate_backup_settings(effective, patch, preset)
+
     if "inherit_fields" in patch:
         fields = patch["inherit_fields"]
-        if not preset or len(patch) != 1 or not isinstance(fields, list):
+        if not preset or len(patch) != 1 or not isinstance(fields, list) or not fields or any(
+            not isinstance(key, str) or key not in state_mod.DEFAULTS or key in state_mod.GLOBAL_FIELDS for key in fields
+        ):
             raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="inherit_fields"))
-        try:
-            state_mod.inherit_preset_fields(preset, fields)
-        except ValueError as exc:
-            raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="inherit_fields")) from exc
+        validator = validate_backup if state_mod.BACKUP_FIELDS.intersection(fields) else None
+        state_mod.inherit_preset_fields(preset, fields, validate=validator)
         return build_dashboard_snapshot(preset=preset)
     if "preset_overrides" in patch or (preset and state_mod.GLOBAL_FIELDS.intersection(patch)):
         raise ValueError(i18n_mod.msg("settings_invalid", lang=base["language"], field="preset"))
     current = state_mod.for_preset(preset, base)
     lang = state_mod.normalize_language(patch.get("language") or current.get("language"))
     clean_patch = {k: v for k, v in patch.items() if k in state_mod.DEFAULTS and v is not None}
+    if "advisor_mode" in clean_patch and clean_patch["advisor_mode"] not in ("classic", "strategic"):
+        raise ValueError(i18n_mod.msg("settings_invalid", lang=lang, field="advisor_mode"))
+    if clean_patch.get("advisor_mode") == "strategic" and gate_mod.native_compatibility(base, selected_preset=preset)["native_active"]:
+        raise ValueError(i18n_mod.msg("strategic_native", lang=lang))
 
     if "secondary_reference_model" in clean_patch:
         raw_sec = str(clean_patch["secondary_reference_model"]).strip()
@@ -215,17 +254,14 @@ def apply_settings_patch(patch: dict[str, Any], preset: str = "", reset: bool = 
         clean_patch["ladder"] = state_mod.parse_ladder(clean_patch["ladder"], strict=True)
         if not clean_patch["ladder"]:
             raise ValueError(i18n_mod.msg("settings_invalid", lang=lang, field="ladder"))
-    if {"secondary_reference_model", "enable_secondary_fallback"} & clean_patch.keys():
-        next_config = {**current, **clean_patch}
-        if next_config["enable_secondary_fallback"] or clean_patch.get("secondary_reference_model"):
-            _doctor_mod.validate_backups(next_config["secondary_reference_model"], lang, preset)
+    validator = validate_backup if reset or state_mod.BACKUP_FIELDS.intersection(clean_patch) else None
     if preset and (clean_patch or reset):
-        state_mod.save_preset(preset, clean_patch, reset=reset)
+        state_mod.save_preset(preset, clean_patch, reset=reset, validate=validator)
     elif clean_patch:
         if clean_patch.get("enabled") is True and not gate_mod.status(current).get("installed"):
             if not gate_mod.install().get("ok"):
                 raise RuntimeError(i18n_mod.msg("inactive_gate", lang=lang))
-        state_mod.save(clean_patch)
+        state_mod.save(clean_patch, validate=validator)
     return build_dashboard_snapshot(preset=preset)
 
 
@@ -243,6 +279,14 @@ def api_get_state(days: int = 90, preset: str = "") -> dict[str, Any]:
     return build_dashboard_snapshot(days, preset)
 
 
+@router.get("/status")
+def api_get_status() -> dict[str, Any]:
+    doctor_mod, _, _, _, state_mod = _live_modules()
+    host = doctor_mod._load_hermes_config()
+    base = state_mod.load(host_config=host)
+    return doctor_mod.run_structured(config=base, host_config=host, compact=True)
+
+
 @router.get("/history")
 def api_get_history(days: int = 90) -> dict[str, Any]:
     _check_days(days)
@@ -257,7 +301,9 @@ def api_patch_settings(body: SettingsPatchBody, preset: str = "", reset: bool = 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=i18n.msg("save_failed")) from exc
+        _, _, i18n_mod, _, state_mod = _live_modules()
+        lang = state_mod.normalize_language(body.language) if body.language else i18n_mod.active_language()
+        raise HTTPException(status_code=500, detail=i18n_mod.msg("save_failed", lang=lang)) from exc
 
 
 @router.post("/doctor")
