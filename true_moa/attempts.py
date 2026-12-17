@@ -131,12 +131,17 @@ def wrap_call(original: Callable[..., Any]) -> Callable[..., Any]:
 
 def protect_route(original: Callable[..., Any]) -> Callable[..., Any]:
     def guarded(*args: Any, **kwargs: Any) -> Any:
-        index = 1 if original.__name__ == "_try_payment_fallback" else 0
+        index = 1 if original.__name__ in {"_try_payment_fallback", "_resolve_auto_route"} else 0
         task = args[index] if len(args) > index else kwargs.get("task")
         if task != "moa_reference":
             return original(*args, **kwargs)
         batch = current_batch.get()
         config = batch.config if batch else state.load()
+        if original.__name__ == "_resolve_auto_route":
+            if not config["enabled"]:
+                return original(*args, **kwargs)
+            report.event("aggregator_fallback_blocked", reason="auto_route")
+            return None, None, ""
         if not (config["enabled"] and config["block_aggregator_fallback"]):
             return original(*args, **kwargs)
         if original.__name__ == "_try_configured_fallback_chain" and config.get("advisor_mode") != "strategic":

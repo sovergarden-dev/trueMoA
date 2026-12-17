@@ -867,6 +867,55 @@ def _check_outage_and_recovery(moa_loop: Any, preset_name: str, aux_client: Any,
 
     with patch.object(moa_loop, "call_llm", _boom):
         _exercise_outage(moa_loop, preset_name, aux_client, first_slot_model, original_state, calls, orig_run_references_parallel)
+    state.bind_context(_DummyCtx({**state.DEFAULTS, "enabled": True, "custom_retries": 1, "block_aggregator_fallback": True}))
+    try:
+        before_auto = report.summary()["counters"]["aggregator_fallback_blocked"]
+        openrouter_preset = {
+            "aggregator": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            "reference_models": [{"provider": "openrouter", "model": "google/gemini-2.5-flash", "enabled": True}],
+            "enabled": True,
+        }
+        fake_host = {
+            "moa": {"default_preset": preset_name, "presets": {preset_name: openrouter_preset}},
+            "providers": {"openrouter": {"enabled": False}},
+        }
+        spy_hits = {"n": 0}
+        sentinel = object()
+
+        def _spy_route(*_args: Any, **_kwargs: Any) -> Any:
+            spy_hits["n"] += 1
+            return sentinel, "claude-sonnet-4-6", "anthropic"
+
+        from hermes_cli import runtime_provider as rp
+
+        real_resolve = rp.resolve_runtime_provider
+
+        def _resolve_disabled(requested: str = "", **kw: Any) -> Any:
+            if str(requested).strip().lower() == "openrouter":
+                raise RuntimeError("provider 'openrouter' is disabled in config")
+            return real_resolve(requested=requested, **kw)
+
+        with patch.object(moa_loop, "_run_references_parallel", orig_run_references_parallel), \
+                patch.object(moa_loop, "_resolve_preset_cached", return_value=(openrouter_preset, openrouter_preset)), \
+                patch.object(gate.routes, "host_config", return_value=fake_host), \
+                patch.object(rp, "resolve_runtime_provider", _resolve_disabled), \
+                patch.dict(aux_client._client_cache, {}, clear=True), \
+                patch.object(aux_client, "_try_openrouter", return_value=(None, None)), \
+                patch.object(aux_client, "_try_main_provider_route", _spy_route), \
+                patch.object(aux_client, "_try_discovery_chain", _spy_route):
+            route_client = moa_loop.MoAChatCompletions(preset_name, reference_callback=None, agent=None)
+            blocked_prep = route_client.prepare([{"role": "user", "content": "probe auto route"}])
+            after_blocked = report.summary()["counters"]["aggregator_fallback_blocked"]
+            other_route = aux_client._resolve_auto_route(None, task="compression")
+        outage = (blocked_prep.get("_true_moa_outage") or {}) if isinstance(blocked_prep, dict) else {}
+        check("F3 unavailable openrouter/custom advisor fails closed without auto-routing to main/discovery",
+              "openrouter:google/gemini-2.5-flash" in (outage.get("labels") or ())
+              and int(outage.get("attempts") or 0) >= 1 and spy_hits["n"] == 1
+              and other_route == (sentinel, "claude-sonnet-4-6", "anthropic")
+              and after_blocked > before_auto and not getattr(route_client, "_ref_cache_outputs", None),
+              f"outage={outage!r} spy_hits={spy_hits['n']} blocked_delta={after_blocked - before_auto}")
+    finally:
+        state.bind_context(None)
 
 
 def _exercise_outage(

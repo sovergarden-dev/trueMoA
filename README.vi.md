@@ -284,7 +284,7 @@ Chạy `python selftest.py` tại thư mục gốc plugin bằng môi trường 
 
 Chạy `python tests/http_acceptance.py` trong cùng môi trường để kiểm tra với máy chủ HTTP cục bộ dùng cổng do hệ điều hành cấp. Bộ thử bao gồm đổi địa chỉ nhà cung cấp, mã định danh yêu cầu chứa chữ số, phục hồi sau lỗi, hết thời gian chờ, luồng phản hồi bị cắt, nhiều hồ sơ chạy đồng thời và hai tiến trình lưu preset xen kẽ. Nhật ký ghi thời gian khởi động, thời gian từng ca và số yêu cầu POST của các tình huống truyền nhận. Bộ thử bỏ thời gian nghỉ giữa các lần Hermes thử lại lỗi tạm thời, vẫn gửi đủ yêu cầu HTTP và áp dụng thời hạn chờ. Nếu quá 90 giây, thông báo lỗi cho biết mốc tiến độ cuối ghi nhận được. Nút kiểm thử ngoại tuyến trên Desktop chạy riêng với kết nối mạng bị chặn.
 
-CI kiểm tra hợp đồng trên Python 3.11 và 3.14 ở Linux và Windows. Một tác vụ riêng chạy cả hai bộ kiểm thử tích hợp với mã nguồn Hermes 0.23.2, 1.0.3 và 1.0.5 trên Python 3.14. Kết quả phân biệt ca đạt, lỗi và bỏ qua. Hai ca tích hợp native chỉ chạy khi Hermes cung cấp đủ hai API điều phối.
+CI kiểm tra hợp đồng trên Python 3.11 và 3.14 ở Linux và Windows. Một tác vụ riêng chạy cả hai bộ kiểm thử tích hợp với mã nguồn Hermes 0.23.2, 1.0.3 và 1.0.6 trên Python 3.14. Kết quả phân biệt ca đạt, lỗi và bỏ qua. Hai ca tích hợp native chỉ chạy khi Hermes cung cấp đủ hai API điều phối.
 
 ---
 

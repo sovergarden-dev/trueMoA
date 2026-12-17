@@ -204,10 +204,19 @@ def wrap_stamp(original: Callable[..., Any]) -> Callable[..., Any]:
 
 def wrap_restore(original: Callable[..., Any]) -> Callable[..., Any]:
     def restore(envelope: Any, event: Any) -> None:
-        original(envelope, event)
+        if not isinstance(envelope, dict):
+            original(envelope, event)
+            return
         saved = envelope.get("moa_turn_v1")
-        name = saved.get("preset") if isinstance(saved, dict) else None
-        if not (isinstance(name, str) and name):
+        if "moa_turn_v1" in envelope:
+            name = saved.get("preset") if isinstance(saved, dict) else None
+            if not (isinstance(name, str) and name.strip()):
+                return
+        original(envelope, event)
+        if not isinstance(saved, dict):
+            return
+        name = saved.get("preset")
+        if not (isinstance(name, str) and name.strip()):
             return
         stamp = saved.get(_SELECTION)
         if isinstance(stamp, str) and stamp:

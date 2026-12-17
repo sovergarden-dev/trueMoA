@@ -284,7 +284,7 @@ Run `python selftest.py` from the plugin root using a Python environment with He
 
 Run `python tests/http_acceptance.py` in the same environment to exercise Hermes against a local HTTP server on an ephemeral port. The suite checks endpoint changes, opaque request IDs, recovery, timeouts, broken streams, concurrent profile use and interleaved preset saves. The log shows startup time, elapsed time per case and POST counts for transport scenarios. The fixture skips the Hermes delay between transient retries while retaining the HTTP requests and timeouts. On a 90-second timeout, the error includes the latest available progress. The Desktop offline check runs separately with networking blocked.
 
-CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate integration job pins Hermes 0.23.2, 1.0.3 and 1.0.5 by commit and runs both suites on Python 3.14. Each run reports PASS, FAIL and SKIP separately. The native hook cases require both Hermes verdict APIs.
+CI checks the contracts on Python 3.11 and 3.14 on Linux and Windows. A separate integration job pins Hermes 0.23.2, 1.0.3 and 1.0.6 by commit and runs both suites on Python 3.14. Each run reports PASS, FAIL and SKIP separately. The native hook cases require both Hermes verdict APIs.
 
 ---
 

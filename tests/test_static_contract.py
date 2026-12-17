@@ -532,8 +532,16 @@ def test_concise_prompt_empty_guard_and_sticky_failover() -> None:
     assert not optimize.is_empty_or_refusal_response("Tôi không thể mở tệp. Hãy kiểm tra quyền đọc.")
     assert not optimize.is_empty_or_refusal_response("I can't access the project, but try `pytest -q`.")
     assert not optimize.has_tool_error_signal([{"role": "tool", "content": "10 passed, 0 failed"}])
+    assert not optimize.tool_failure(json.dumps({"exit_code": 0, "status": "ok"}))
     for message in ("2 failed", "error: missing file", "HTTP 404", "Access is denied."):
         assert optimize.has_tool_error_signal([{"role": "assistant", "content": f"[tool result: {message}]"}])
+    for payload in (
+        {"exit_code": 0, "state": "failed"},
+        {"exit_code": 0, "conclusion": "cancelled"},
+        {"exit_code": 0, "status": "timeout"},
+        {"exit_code": 0, "verification_evidence": {"status": "failed"}},
+    ):
+        assert optimize.tool_failure(json.dumps(payload)), payload
     assert optimize.is_empty_or_refusal_response("Check `gate.py` first and run `pytest`.") is False
 
     sticky = optimize.StickyFallbackTracker()
@@ -1780,15 +1788,38 @@ def test_seam_layout_accepts_only_all_or_none_of_the_legacy_one_shot_hooks(monke
     monkeypatch.setitem(sys.modules, "hermes_cli.moa_config", SimpleNamespace(MOA_MARKER_PREFIX="MOA:"))
     assert "layout_drift" in gate._live_bindings()[1]
 
-    from true_moa import routes, state
+    from true_moa import attempts, report, routes, state
 
     monkeypatch.setattr(state, "enabled", lambda: True)
-    restore = routes.wrap_restore(lambda envelope, event: None)
-    stripped, malformed = SimpleNamespace(), SimpleNamespace()
+
+    def _real_restore(envelope: Any, event: Any) -> None:
+        if "moa_turn_v1" in envelope:
+            event._moa_preset = envelope["moa_turn_v1"]["preset"]
+
+    restore = routes.wrap_restore(_real_restore)
+    stripped = SimpleNamespace()
     restore({"moa_turn_v1": {"preset": "lab"}}, stripped)
-    restore({"moa_turn_v1": {}}, malformed)
     assert stripped._moa_preset == "lab" and stripped._moa_preset.policy == ""
-    assert not hasattr(malformed, "_moa_preset")
+    bad_envs: tuple[dict[str, Any], ...] = ({"moa_turn_v1": {}}, {"moa_turn_v1": None}, {"moa_turn_v1": {"preset": "  "}})
+    for bad_env in bad_envs:
+        malformed = SimpleNamespace()
+        restore(bad_env, malformed)
+        assert not hasattr(malformed, "_moa_preset"), bad_env
+
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(report, "event", lambda name, **kw: recorded.append((name, kw)))
+    monkeypatch.setattr(state, "load", lambda: {**state.DEFAULTS, "enabled": True, "block_aggregator_fallback": False})
+
+    def _resolve_auto_route(main_runtime: Any = None, task: str | None = None) -> tuple[str, str, str]:
+        return ("client", "model", f"auto:{task}")
+
+    wrapped_auto = attempts.protect_route(_resolve_auto_route)
+    assert wrapped_auto(None, "moa_reference") == (None, None, "")
+    assert wrapped_auto(task="moa_reference") == (None, None, "")
+    assert wrapped_auto(None, task="compression") == ("client", "model", "auto:compression")
+    assert [kw["reason"] for name, kw in recorded if name == "aggregator_fallback_blocked"] == ["auto_route", "auto_route"]
+    monkeypatch.setattr(state, "load", lambda: {**state.DEFAULTS, "enabled": False, "block_aggregator_fallback": True})
+    assert wrapped_auto(task="moa_reference") == ("client", "model", "auto:moa_reference")
 
 
 def test_desktop_never_invents_a_seam_total() -> None:

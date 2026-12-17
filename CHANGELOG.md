@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Pin the modern CI integration and Desktop regression legs to Hermes `1.0.6` (`bfc3c81caa28`) alongside `0.23.2` and `1.0.3`.
+
+### Fixed
+
+- Block `_resolve_auto_route` for `moa_reference` tasks when the gate is armed so unavailable `openrouter`, `custom`, or `auto` advisor routes fail closed instead of silently routing to the aggregator or an unrelated provider.
+- Guard malformed queued Gateway `moa_turn_v1` envelopes before delegating to Hermes `restore_moa_turn`, preventing `KeyError` and `TypeError` when `moa_turn_v1` is not a dict or lacks a non-empty string `preset`.
+- Detect tool failures reported via `state`, `conclusion`, or `verification_evidence.status` even when `exit_code` is `0`.
+
 ## [1.9.2] - 2026-12-16
 
 ### Changed

@@ -655,7 +655,11 @@ def tool_failure(segment: str, depth: int = 0, *, tool_name: str = "", command: 
                 return False
             if result.get("error") or result.get("success") is False or result.get("ok") is False:
                 return True
-            if str(result.get("status", "")).strip().lower() in ("failed", "failure", "error"):
+            if any(str(result.get(k, "")).strip().lower() in ("failed", "failure", "error", "cancelled", "timeout", "timed_out")
+                   for k in ("status", "state", "conclusion")):
+                return True
+            ve = result.get("verification_evidence")
+            if isinstance(ve, dict) and str(ve.get("status") or "").strip().lower() in ("failed", "failure", "error"):
                 return True
             if not pending_result(result) and any(negative_check(result.get(key)) for key in CHECK_FIELDS):
                 return True
