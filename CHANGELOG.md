@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [1.9.4] - 2026-12-17
+
+### Fixed
+
+- Guard `aux._get_cached_client` for `provider="auto"` and `task="moa_reference"` so a client cached while the gate was disabled is never reused after enabling True MoA mid-process.
+- Share explicit failure-status detection between `is_benign_exit()` and `tool_failure()` so benign-exit suppression does not mask `timed_out` states or `verification_evidence.status` failures (`failure`, `error`) when an allowlisted read-only command exits `1`.
+
 ## [1.9.3] - 2026-12-17
 
 ### Changed
