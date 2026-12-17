@@ -130,21 +130,29 @@ def wrap_call(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def protect_route(original: Callable[..., Any]) -> Callable[..., Any]:
+    name = original.__name__
+    task_index = {"_try_payment_fallback": 1, "_resolve_auto_route": 1, "_get_cached_client": 8}.get(name, 0)
+
     def guarded(*args: Any, **kwargs: Any) -> Any:
-        index = 1 if original.__name__ in {"_try_payment_fallback", "_resolve_auto_route"} else 0
-        task = args[index] if len(args) > index else kwargs.get("task")
+        task = args[task_index] if len(args) > task_index else kwargs.get("task")
         if task != "moa_reference":
             return original(*args, **kwargs)
         batch = current_batch.get()
         config = batch.config if batch else state.load()
-        if original.__name__ == "_resolve_auto_route":
+        if name == "_get_cached_client":
+            provider = args[0] if args else kwargs.get("provider")
+            if (str(provider or "").strip().lower() or "auto") != "auto" or not config["enabled"]:
+                return original(*args, **kwargs)
+            report.event("aggregator_fallback_blocked", reason="auto_route")
+            return None, None
+        if name == "_resolve_auto_route":
             if not config["enabled"]:
                 return original(*args, **kwargs)
             report.event("aggregator_fallback_blocked", reason="auto_route")
             return None, None, ""
         if not (config["enabled"] and config["block_aggregator_fallback"]):
             return original(*args, **kwargs)
-        if original.__name__ == "_try_configured_fallback_chain" and config.get("advisor_mode") != "strategic":
+        if name == "_try_configured_fallback_chain" and config.get("advisor_mode") != "strategic":
             result = original(*args, **kwargs)
             client, model, label = result
             if client is None:

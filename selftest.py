@@ -914,6 +914,36 @@ def _check_outage_and_recovery(moa_loop: Any, preset_name: str, aux_client: Any,
               and other_route == (sentinel, "claude-sonnet-4-6", "anthropic")
               and after_blocked > before_auto and not getattr(route_client, "_ref_cache_outputs", None),
               f"outage={outage!r} spy_hits={spy_hits['n']} blocked_delta={after_blocked - before_auto}")
+        warm_ctx = _DummyCtx({**state.DEFAULTS, "enabled": False, "custom_retries": 1, "block_aggregator_fallback": False})
+        state.bind_context(warm_ctx)
+        warm_sentinel = SimpleNamespace()
+
+        def _warm_spy_route(*_args: Any, **_kwargs: Any) -> Any:
+            return warm_sentinel, "claude-sonnet-4-6", "anthropic"
+
+        with patch.object(moa_loop, "_run_references_parallel", orig_run_references_parallel), \
+                patch.object(moa_loop, "_resolve_preset_cached", return_value=(openrouter_preset, openrouter_preset)), \
+                patch.object(gate.routes, "host_config", return_value=fake_host), \
+                patch.object(rp, "resolve_runtime_provider", _resolve_disabled), \
+                patch.dict(aux_client._client_cache, {}, clear=True), \
+                patch.object(aux_client, "_try_openrouter", return_value=(None, None)), \
+                patch.object(aux_client, "_try_main_provider_route", _warm_spy_route), \
+                patch.object(aux_client, "_try_discovery_chain", _warm_spy_route):
+            cold_auto = aux_client._get_cached_client("auto", task="moa_reference")
+            cache_warmed = len(aux_client._client_cache)
+            warm_ctx.set_config("enabled", True)
+            blocked_warm = aux_client._get_cached_client("auto", task="moa_reference")
+            warm_client = moa_loop.MoAChatCompletions(preset_name, reference_callback=None, agent=None)
+            warm_prep = warm_client.prepare([{"role": "user", "content": "probe warm auto cache"}])
+            other_warm = aux_client._get_cached_client("auto", task="compression")
+        warm_outage = (warm_prep.get("_true_moa_outage") or {}) if isinstance(warm_prep, dict) else {}
+        check("F3b cached auto client is blocked for moa_reference after enabling mid-process",
+              cold_auto == (warm_sentinel, "claude-sonnet-4-6") and cache_warmed >= 1
+              and blocked_warm == (None, None)
+              and "openrouter:google/gemini-2.5-flash" in (warm_outage.get("labels") or ())
+              and int(warm_outage.get("attempts") or 0) >= 1 and not getattr(warm_client, "_ref_cache_outputs", None)
+              and other_warm == (warm_sentinel, "claude-sonnet-4-6"),
+              f"cold={cold_auto!r} warmed={cache_warmed} blocked={blocked_warm!r} outage={warm_outage!r}")
     finally:
         state.bind_context(None)
 

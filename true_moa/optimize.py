@@ -592,6 +592,17 @@ def _parse_int_code(value: Any) -> int | None:
     return None
 
 
+_FAILURE_STATUSES = frozenset({"failed", "failure", "error", "cancelled", "timeout", "timed_out"})
+_VERIFICATION_FAILURE_STATUSES = frozenset({"failed", "failure", "error"})
+
+
+def _has_explicit_failure_status(data: dict[str, Any]) -> bool:
+    if any(str(data.get(k) or "").strip().lower() in _FAILURE_STATUSES for k in ("status", "state", "conclusion")):
+        return True
+    ve = data.get("verification_evidence")
+    return isinstance(ve, dict) and str(ve.get("status") or "").strip().lower() in _VERIFICATION_FAILURE_STATUSES
+
+
 def is_benign_exit(data: dict[str, Any], *, tool_name: str = "", command: str = "") -> bool:
     """True only for known single-command no-match/diff exit 1 with zero error or check-failure signals."""
     if not isinstance(data, dict) or not isinstance(command, str) or not command.strip():
@@ -603,11 +614,7 @@ def is_benign_exit(data: dict[str, Any], *, tool_name: str = "", command: str = 
         return False
     if data.get("error") or data.get("success") is False or data.get("ok") is False:
         return False
-    if any(str(data.get(k, "")).strip().lower() in ("failed", "failure", "error", "cancelled", "timeout")
-           for k in ("status", "state", "conclusion")):
-        return False
-    ve = data.get("verification_evidence")
-    if isinstance(ve, dict) and str(ve.get("status") or "").strip().lower() == "failed":
+    if _has_explicit_failure_status(data):
         return False
     if any(negative_check(data.get(k)) for k in CHECK_FIELDS):
         return False
@@ -655,11 +662,7 @@ def tool_failure(segment: str, depth: int = 0, *, tool_name: str = "", command: 
                 return False
             if result.get("error") or result.get("success") is False or result.get("ok") is False:
                 return True
-            if any(str(result.get(k, "")).strip().lower() in ("failed", "failure", "error", "cancelled", "timeout", "timed_out")
-                   for k in ("status", "state", "conclusion")):
-                return True
-            ve = result.get("verification_evidence")
-            if isinstance(ve, dict) and str(ve.get("status") or "").strip().lower() in ("failed", "failure", "error"):
+            if _has_explicit_failure_status(result):
                 return True
             if not pending_result(result) and any(negative_check(result.get(key)) for key in CHECK_FIELDS):
                 return True

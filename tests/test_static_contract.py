@@ -542,6 +542,44 @@ def test_concise_prompt_empty_guard_and_sticky_failover() -> None:
         {"exit_code": 0, "verification_evidence": {"status": "failed"}},
     ):
         assert optimize.tool_failure(json.dumps(payload)), payload
+    assert optimize.is_benign_exit({"exit_code": 1}, command="rg needle src") is True
+    assert optimize.tool_failure(json.dumps({"exit_code": 1}), command="rg needle src") is False
+    for payload in (
+        {"exit_code": 1, "state": "timed_out"},
+        {"exit_code": 1, "verification_evidence": {"status": "error"}},
+        {"exit_code": 1, "verification_evidence": {"status": "failure"}},
+    ):
+        assert optimize.is_benign_exit(payload, command="rg needle src") is False, payload
+        assert optimize.tool_failure(json.dumps(payload), command="rg needle src") is True, payload
+
+    tracker = optimize.AdaptiveFanoutTracker()
+    instr = "[advise]"
+    _, _, init_snap = tracker.evaluate(
+        facade_id=9, ref_messages=[{"role": "user", "content": "check"}], slots_sig=("bp:m",),
+        advisory_instruction=instr, has_cached_outputs=False, max_interval=5, keepalive_s=240, now=10.0,
+    )
+    tracker.mark_refreshed(9, init_snap)
+
+    def _eval_rg(payload: dict[str, Any], *, now: float) -> tuple[str, str]:
+        msgs: list[dict[str, Any]] = [
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "terminal", "arguments": '{"command":"rg needle src"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": json.dumps(payload)},
+            {"role": "user", "content": instr},
+        ]
+        token = optimize.source_errors.set(optimize.current_tool_errors(msgs[:-1]))
+        try:
+            action, reason, _ = tracker.evaluate(
+                facade_id=9, ref_messages=msgs, slots_sig=("bp:m",),
+                advisory_instruction=instr, has_cached_outputs=True, max_interval=5, keepalive_s=240, now=now,
+            )
+            return action, reason
+        finally:
+            optimize.source_errors.reset(token)
+
+    assert _eval_rg({"exit_code": 1}, now=20.0) == ("reuse", "mechanical_step")
+    for payload in ({"exit_code": 1, "state": "timed_out"}, {"exit_code": 1, "verification_evidence": {"status": "error"}}):
+        assert _eval_rg(payload, now=30.0) == ("refresh", "tool_error"), payload
     assert optimize.is_empty_or_refusal_response("Check `gate.py` first and run `pytest`.") is False
 
     sticky = optimize.StickyFallbackTracker()
@@ -1820,6 +1858,34 @@ def test_seam_layout_accepts_only_all_or_none_of_the_legacy_one_shot_hooks(monke
     assert [kw["reason"] for name, kw in recorded if name == "aggregator_fallback_blocked"] == ["auto_route", "auto_route"]
     monkeypatch.setattr(state, "load", lambda: {**state.DEFAULTS, "enabled": False, "block_aggregator_fallback": True})
     assert wrapped_auto(task="moa_reference") == ("client", "model", "auto:moa_reference")
+
+    assert "aux._get_cached_client" in gate._SUPPORT and "aux._get_cached_client" in gate._CORE_SUPPORT
+    fake_cache: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _get_cached_client(
+        provider: str | None, model: str | None = None, async_mode: bool = False, base_url: str | None = None,
+        api_key: str | None = None, api_mode: str | None = None, main_runtime: Any = None,
+        is_vision: bool = False, task: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        key = (str(provider), str(task or ""))
+        if key not in fake_cache:
+            fake_cache[key] = (f"cached:{provider}", f"model:{task or ''}")
+        return fake_cache[key]
+
+    wrapped_cached = attempts.protect_route(_get_cached_client)
+    monkeypatch.setattr(state, "load", lambda: {**state.DEFAULTS, "enabled": False, "block_aggregator_fallback": True})
+    assert wrapped_cached("auto", task="moa_reference") == ("cached:auto", "model:moa_reference")
+    assert wrapped_cached("auto", None, False, None, None, None, None, False, "moa_reference") == ("cached:auto", "model:moa_reference")
+    monkeypatch.setattr(state, "load", lambda: {**state.DEFAULTS, "enabled": True, "block_aggregator_fallback": False})
+    before_cached_ev = len(recorded)
+    assert wrapped_cached("auto", task="moa_reference") == (None, None)
+    assert wrapped_cached(" AUTO ", task="moa_reference") == (None, None)
+    assert wrapped_cached(None, task="moa_reference") == (None, None)
+    assert wrapped_cached("auto", None, False, None, None, None, None, False, "moa_reference") == (None, None)
+    assert [kw["reason"] for _, kw in recorded[before_cached_ev:]] == ["auto_route"] * 4
+    assert wrapped_cached("openrouter", task="moa_reference") == ("cached:openrouter", "model:moa_reference")
+    assert wrapped_cached("openai-codex", task="moa_reference") == ("cached:openai-codex", "model:moa_reference")
+    assert wrapped_cached("auto", task="compression") == ("cached:auto", "model:compression")
 
 
 def test_desktop_never_invents_a_seam_total() -> None:
